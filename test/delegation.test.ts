@@ -7,9 +7,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT as context, sessionOf, Workspace } from "@earendil-works/pi-roam/v1";
+import {
+	callerKeyOf,
+	BACKGROUND_CONTEXT as context,
+	type FolderPath,
+	idOf,
+	sessionOf,
+	ThingsList,
+	until,
+	Workspace,
+	withTicks,
+} from "@earendil-works/pi-roam/v1";
+import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { makeThing, makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
-import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { AgentKind, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	ids,
 	owner as machineOwner,
@@ -312,5 +323,222 @@ describe("Kanban agent tools & session delegation", () => {
 		assert.equal(out.sessionName, "Deps Auditor");
 		assert.equal(out.statusKind, "live");
 		assert.equal(out.assigneeAfterUnassign, null);
+	});
+
+	it("lets an ordinary agent inside a Project (with NO role on the project) delegate & spawn sessions inheriting the project folder", async () => {
+		const owner = await machineOwner(t, context);
+		const pi = await t.host.root(async (root) => (await root.get(Things, {})).pi({}, root), context);
+		const provider = await testModelProvider(
+			t,
+			{ workspace: pi, by: owner, script: ["Working in acme-app now!"] },
+			context,
+		);
+		const model = { provider, model: ids.model("faux-1"), thinking: "off" } as const;
+
+		const projectDir = ids.folder(await mkdtemp(join(tmpdir(), "acme-app-proj-"))) as FolderPath;
+		const otherDir = ids.folder(await mkdtemp(join(tmpdir(), "other-proj-"))) as FolderPath;
+
+		try {
+			const { acmeApp, otherProject, projectBoard } = await t.host.root(async (root) => {
+				const things = await root.get(Things, {});
+				const by = { kind: "person", person: owner.person } as const;
+				const madeProject = await makeWorkspace(
+					things,
+					Project,
+					{ workspace: pi, name: "acme-app", input: { folder: projectDir, model }, by },
+					root,
+				);
+				const madeOther = await makeWorkspace(
+					things,
+					Project,
+					{ workspace: pi, name: "other-project", input: { folder: otherDir, model }, by },
+					root,
+				);
+				// Move the test harness's session into acme-app WITHOUT granting any role on acme-app or Pi.
+				const rootPlace = await root.get(Workspace, { workspace: pi });
+				await withTicks(rootPlace, "move")!.moveWorkspace(
+					{ workspace: h.session, to: madeProject.workspace },
+					root,
+				);
+				rootPlace.release();
+
+				const madeBoard = await makeThing(
+					things,
+					BoardKind,
+					{ workspace: madeProject.workspace, name: "acme-app Board", input: {}, by },
+					root,
+				);
+				return {
+					acmeApp: madeProject.workspace,
+					otherProject: madeOther.workspace,
+					projectBoard: madeBoard.thing,
+				};
+			}, context);
+
+			// Confirm the session agent truly has NO role on acme-app itself.
+			const roleOnProject = await t.host.root(async (root) => {
+				const things = await root.get(Things, {});
+				return things.answerOf(
+					{
+						workspace: acmeApp,
+						thing: acmeApp,
+						callerKey: callerKeyOf({ kind: "agent", session: h.session }),
+					},
+					root,
+				);
+			}, context);
+			assert.equal(roleOnProject, null, "normal project session agents have no role on the project itself");
+
+			h.respond([
+				fauxAssistantMessage(
+					[
+						fauxToolCall("codemode", {
+							code: `
+								const board = ${JSON.stringify(projectBoard)};
+								const acmeApp = ${JSON.stringify(acmeApp)};
+								const otherProject = ${JSON.stringify(otherProject)};
+								const selfSession = ${JSON.stringify(h.session)};
+
+								// 1. Spawn omitting workspace -> defaults to acme-app
+								const { card: c1 } = await tools.vikash__kanban__board__add_card({ board, title: "Build API client" });
+								const d1 = await tools.vikash__kanban__board__delegate({
+									board,
+									cardId: c1.id,
+									target: { kind: "spawn", name: "API Client Worker" },
+									instructions: "Implement WebSocket transport.",
+								});
+
+								// 2. Spawn passing acme-app explicitly -> allowed
+								const { card: c2 } = await tools.vikash__kanban__board__add_card({ board, title: "Write tests" });
+								const d2 = await tools.vikash__kanban__board__delegate({
+									board,
+									cardId: c2.id,
+									target: { kind: "spawn", workspace: acmeApp, name: "Test Worker" },
+								});
+
+								// 3. Self-assign via existing -> succeeds cleanly without self-notification error
+								const { card: c3 } = await tools.vikash__kanban__board__add_card({ board, title: "Coordinate tasks" });
+								const d3 = await tools.vikash__kanban__board__delegate({
+									board,
+									cardId: c3.id,
+									target: { kind: "existing", session: selfSession },
+								});
+
+								// 4. Spawn in unrelated project -> must be refused
+								let otherError = null;
+								try {
+									await tools.vikash__kanban__board__delegate({
+										board,
+										cardId: c3.id,
+										target: { kind: "spawn", workspace: otherProject, name: "Escape" },
+									});
+								} catch (err) {
+									otherError = String(err?.message ?? err);
+								}
+
+								// 5. Board created inside agent's own session -> spawned worker gets board write access
+								const { board: localBoard } = await tools.vikash__kanban__board__make({ name: "Local Plan" });
+								const { card: cLocal } = await tools.vikash__kanban__board__add_card({ board: localBoard, title: "Subtask" });
+								const dLocal = await tools.vikash__kanban__board__delegate({
+									board: localBoard,
+									cardId: cLocal.id,
+									target: { kind: "spawn", name: "Local Helper" },
+								});
+
+								// 6. Sibling sessions in acme-app appear in sessions()
+								const { sessions } = await tools.vikash__kanban__board__sessions({ board });
+
+								return {
+									d1: { session: d1.session, spawned: d1.spawned, notified: d1.notified },
+									d2: { session: d2.session, spawned: d2.spawned, notified: d2.notified },
+									d3: { session: d3.session, notified: d3.notified, note: d3.note ?? null },
+									otherError,
+									localBoard,
+									dLocalSession: dLocal.session,
+									listedIds: sessions.map((s) => s.session),
+								};
+							`,
+						}),
+					],
+					{ stopReason: "toolUse" },
+				),
+				fauxAssistantMessage([fauxText("All project delegations succeeded.")]),
+			]);
+
+			const run = await h.ask("Delegate work inside acme-app.", context);
+			assert.equal(run.status, "done");
+
+			const out = parseScriptJson(h.results()[0]!.text) as {
+				d1: { session: string; spawned: boolean; notified: boolean };
+				d2: { session: string; spawned: boolean; notified: boolean };
+				d3: { session: string; notified: boolean; note: string | null };
+				otherError: string | null;
+				localBoard: string;
+				dLocalSession: string;
+				listedIds: string[];
+			};
+
+			assert.equal(out.d1.spawned, true);
+			assert.equal(out.d1.notified, true);
+			assert.equal(out.d2.spawned, true);
+			assert.equal(out.d2.notified, true);
+			assert.equal(out.d3.session, h.session);
+			assert.equal(out.d3.notified, false);
+			assert.ok(out.otherError?.includes("not in"), `expected refusal, got: ${out.otherError}`);
+			assert.ok(out.listedIds.includes(out.d1.session));
+			assert.ok(out.listedIds.includes(out.d2.session));
+
+			// Verify spawned session d1 lives under acme-app AND inherited acme-app's folder & model!
+			const spawnedDetails = await t.host.root(async (root) => {
+				const place = await root.get(Workspace, {
+					workspace: out.d1.session as import("@earendil-works/pi-roam/v1").WorkspaceId,
+				});
+				const info = await until(place.info, () => true, root);
+				place.release();
+
+				const agentList = await root.get(ThingsList, {
+					workspace: out.d1.session as import("@earendil-works/pi-roam/v1").WorkspaceId,
+					kind: AgentKind.name,
+					from: "here",
+				});
+				const watched = await agentList.list.watch(root);
+				const agentRow = watched.value.rows[0]!;
+				await watched.stop();
+				agentList.release();
+
+				const agent = await root.get(AgentKind.contract, {
+					workspace: out.d1.session as import("@earendil-works/pi-roam/v1").WorkspaceId,
+					thing: idOf(AgentKind, agentRow)!,
+				});
+				const location = await until(agent.location, () => true, root);
+				const agentModel = await until(agent.model, () => true, root);
+				agent.release();
+
+				const things = await root.get(Things, {});
+				const localBoardGrant = await things.answerOf(
+					{
+						workspace: h.session,
+						thing: out.localBoard as import("@earendil-works/pi-roam/v1").ThingId,
+						callerKey: callerKeyOf({
+							kind: "agent",
+							session: out.dLocalSession as import("@earendil-works/pi-roam/v1").SessionId,
+						}),
+					},
+					root,
+				);
+				return { parent: info.parent, location, agentModel, localBoardTicks: localBoardGrant?.ticks ?? [] };
+			}, context);
+
+			assert.equal(spawnedDetails.parent, acmeApp);
+			assert.equal(spawnedDetails.location?.folder, projectDir);
+			assert.equal(spawnedDetails.agentModel?.model, "faux-1");
+			assert.ok(
+				spawnedDetails.localBoardTicks.includes("write"),
+				`spawned helper must have write access on session-local board, got: ${JSON.stringify(spawnedDetails.localBoardTicks)}`,
+			);
+		} finally {
+			await rm(projectDir, { recursive: true, force: true });
+			await rm(otherDir, { recursive: true, force: true });
+		}
 	});
 });

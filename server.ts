@@ -38,7 +38,7 @@ export default defineFacet((host) => {
 				readCard: ({ cardId }, ctx) => store.readCard({ board: thing, cardId }, ctx),
 
 				listSessions: (_args, ctx) =>
-					listSessionsForCaller(serverHost, caller, ctx).then((sessions) => ({ sessions })),
+					listSessionsForCaller(serverHost, thing, workspace, caller, ctx).then((sessions) => ({ sessions })),
 
 				assigneeStatus: ({ cardId, entries }, ctx) =>
 					readAssigneeStatus(serverHost, store, thing, caller, cardId, entries, ctx),

@@ -19,6 +19,7 @@ import {
 	SelectionList,
 	type SessionId,
 	sessionOf,
+	ThingPlace,
 	ThingsList,
 	until,
 	uuidv7,
@@ -30,8 +31,11 @@ import { MessagesKind } from "@earendil-works/pi-roam/v1/agent-to-agent";
 import type { InputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import { makeWorkspace, People, SessionAccess, setRowFacts, Things } from "@earendil-works/pi-roam/v1/server";
 import { setSessionInbox } from "@earendil-works/pi-roam/v1/server/agent-to-agent";
+import { nearestDefaults } from "@earendil-works/pi-roam/v1/server/sessions";
 import {
+	AgentKind,
 	type ControlAnswer,
+	type ModelChoiceOrNull,
 	SAID_MAX,
 	SessionControl,
 	type SessionSummary,
@@ -56,7 +60,7 @@ import { messages } from "./messages.ts";
 import type { KanbanStore } from "./own.server.ts";
 import { kanbanPlugin } from "./plugin.ts";
 
-/** Selection used by the server to list live sessions under a place (e.g. an agent network's root). */
+/** Selection used by the server to list live sessions under a place (e.g. a project or agent network root). */
 export const LiveSessionsSelection = kanbanPlugin.selection("live-sessions", {
 	kinds: [SessionWorkspace],
 	depth: "everything",
@@ -164,6 +168,100 @@ export async function readLiveSession(
 	}
 }
 
+/** Finds the workspace where `board` actually lives (not a child session it came down to). */
+async function boardHomeOf(board: BoardId, fallback: WorkspaceId, root: Ctx<PiRoamPrincipal>): Promise<WorkspaceId> {
+	let place: Reference<typeof ThingPlace>;
+	try {
+		place = await root.get(ThingPlace, { thing: board });
+	} catch {
+		return fallback;
+	}
+	try {
+		const ws = await until(place.workspace, (w) => w !== "", root);
+		return ws;
+	} catch {
+		return fallback;
+	} finally {
+		place.release();
+	}
+}
+
+/** Resolves the container workspace for `ws` (its parent if `ws` is a session, else `ws` itself); `null` if unavailable. */
+async function containerOfWorkspace(ws: WorkspaceId, root: Ctx<PiRoamPrincipal>): Promise<WorkspaceId | null> {
+	let place: Reference<typeof Workspace>;
+	try {
+		place = await root.get(Workspace, { workspace: ws });
+	} catch (error) {
+		if (isChordError(error, "forbidden")) return null;
+		throw error;
+	}
+	try {
+		const info = await until(place.info, () => true, root);
+		return info.kind === SessionWorkspace.name ? info.parent : info.workspace;
+	} catch (error) {
+		if (isChordError(error, "forbidden")) return null;
+		throw error;
+	} finally {
+		place.release();
+	}
+}
+
+/** Walks workspace ancestors from `start` up to Pi (inclusive). */
+async function workspaceAncestors(start: WorkspaceId, root: Ctx<PiRoamPrincipal>): Promise<WorkspaceId[]> {
+	const chain: WorkspaceId[] = [];
+	let current: WorkspaceId | null = start;
+	const visited = new Set<WorkspaceId>();
+	while (current !== null && !visited.has(current)) {
+		visited.add(current);
+		let place: Reference<typeof Workspace>;
+		try {
+			place = await root.get(Workspace, { workspace: current });
+		} catch (error) {
+			if (isChordError(error, "forbidden")) break;
+			throw error;
+		}
+		try {
+			const info = await until(place.info, () => true, root);
+			chain.push(info.workspace);
+			current = info.parent;
+		} catch (error) {
+			if (isChordError(error, "forbidden")) break;
+			throw error;
+		} finally {
+			place.release();
+		}
+	}
+	return chain;
+}
+
+/** Reads a session's currently configured model, used as fallback when SessionDefaults has no model set. */
+async function sessionModelOf(session: SessionId, root: Ctx<PiRoamPrincipal>): Promise<ModelChoiceOrNull> {
+	let list: Reference<typeof ThingsList>;
+	try {
+		list = await root.get(ThingsList, { workspace: session, kind: AgentKind.name, from: "here" });
+	} catch {
+		return null;
+	}
+	try {
+		const watched = await list.list.watch(root);
+		const row = watched.value.rows[0];
+		await watched.stop();
+		if (row === undefined) return null;
+		const agentId = idOf(AgentKind, row);
+		if (agentId === undefined) return null;
+		const agent = await root.get(AgentKind.contract, { workspace: session, thing: agentId });
+		try {
+			return await until(agent.model, () => true, root);
+		} finally {
+			agent.release();
+		}
+	} catch {
+		return null;
+	} finally {
+		list.release();
+	}
+}
+
 /** Finds the nearest unhidden `pi.agent-to-agent.messages` thing in effect at `workspace`, if any. */
 async function a2aNetworkOf(
 	workspace: WorkspaceId,
@@ -192,19 +290,21 @@ async function a2aNetworkOf(
 	}
 }
 
+type MessageCheck = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+
 /**
- * Checks whether `caller` is permitted to send a message to `targetSession` directly.
+ * Checks whether `caller` is permitted to send a message to `target` directly, returning a clear refusal reason when not.
  * - Person: must have `send` tick on the session's agent thing (`SessionAccess`).
  * - Agent: may send if targeting another live session where the caller is Admin, or in the same A2A network
- *   (with a non-private target, or one where caller is Admin); never messages itself.
+ *   when the target session is shared (`!isPrivate`); never messages itself.
  * - Server: allowed.
  */
-async function canCallerMessageSession(
+async function checkCallerMessageSession(
 	caller: Caller,
 	target: LiveSessionInfo,
 	root: Ctx<PiRoamPrincipal>,
-): Promise<boolean> {
-	if (caller.kind === "server") return true;
+): Promise<MessageCheck> {
+	if (caller.kind === "server") return { ok: true };
 	if (caller.kind === "person") {
 		const access = await root.get(SessionAccess, {
 			session: target.session,
@@ -212,37 +312,106 @@ async function canCallerMessageSession(
 		});
 		try {
 			const answer = await until(access.answer, (v) => v !== undefined, root);
-			return answer?.ticks.includes("send") === true;
+			return answer?.ticks.includes("send") === true
+				? { ok: true }
+				: {
+						ok: false,
+						reason: `kanban: you do not have Send permission on session "${target.name}" (${target.session})`,
+					};
 		} finally {
 			access.release();
 		}
 	}
-	// Agent caller
-	if (caller.session === target.session) return false;
+	if (caller.session === target.session) {
+		return { ok: false, reason: "kanban: cannot send a notification message to your own session" };
+	}
 	const things = await root.get(Things, {});
 	const adminAnswer = await things.answerOf(
 		{ workspace: target.session, thing: target.session, callerKey: callerKeyOf(caller) },
 		root,
 	);
-	if (adminAnswer?.ticks.includes("share") === true) return true;
+	if (adminAnswer?.ticks.includes("share") === true) return { ok: true };
 	const [callerNet, targetNet] = await Promise.all([
 		a2aNetworkOf(caller.session, root),
 		a2aNetworkOf(target.session, root),
 	]);
-	if (callerNet !== undefined && targetNet !== undefined && callerNet.thing === targetNet.thing) {
-		// Private sessions default to replies-only unless caller is Admin; non-private sessions in the same network are open.
-		return !target.isPrivate;
+	if (callerNet === undefined) {
+		return {
+			ok: false,
+			reason:
+				"kanban: your session has no Agent to agent network in effect; enable Agent to agent or ask for Admin on the target session",
+		};
 	}
-	return false;
+	if (targetNet === undefined) {
+		return {
+			ok: false,
+			reason: `kanban: session "${target.name}" (${target.session}) has no Agent to agent network in effect`,
+		};
+	}
+	if (callerNet.thing !== targetNet.thing) {
+		return {
+			ok: false,
+			reason: `kanban: session "${target.name}" (${target.session}) is in a different Agent to agent network than your session`,
+		};
+	}
+	if (target.isPrivate) {
+		return {
+			ok: false,
+			reason: `kanban: session "${target.name}" (${target.session}) is Private; make it shared, pass notify: false to assign without messaging, or spawn a new shared session`,
+		};
+	}
+	return { ok: true };
+}
+
+/** Collects live sessions under `scope` from `LiveSessionsSelection` into `seen` (optionally filtering to an A2A network). */
+async function collectSessionsUnder(args: {
+	readonly scope: WorkspaceId;
+	readonly screenKey: string;
+	readonly requiredNetwork?: string;
+	readonly seen: Map<SessionId, LiveSessionInfo>;
+	readonly root: Ctx<PiRoamPrincipal>;
+}): Promise<void> {
+	const { scope, screenKey, requiredNetwork, seen, root } = args;
+	let list: Reference<typeof SelectionList>;
+	try {
+		list = await root.get(SelectionList, {
+			screen: `${LIST_SCREEN}:${screenKey}`,
+			selection: LiveSessionsSelection.name,
+			workspace: scope,
+		});
+	} catch (error) {
+		if (isChordError(error, "forbidden")) return;
+		throw error;
+	}
+	try {
+		const watched = await list.list.watch(root);
+		const rows = watched.value.rows;
+		await watched.stop();
+		for (const row of rows.slice(0, SESSIONS_CAP)) {
+			const sid = sessionOf(row.row as WorkspaceId);
+			if (seen.has(sid)) continue;
+			const live = await readLiveSession(sid, root);
+			if (live === undefined) continue;
+			if (requiredNetwork !== undefined) {
+				const targetNet = await a2aNetworkOf(sid, root);
+				if (targetNet?.thing !== requiredNetwork) continue;
+			}
+			seen.set(sid, live);
+		}
+	} finally {
+		list.release();
+	}
 }
 
 /**
  * Lists live sessions visible to `caller` so owners and orchestrator agents can pick or inspect sessions.
- * For people, reads their `RolePlaces` (all live sessions they have a role in).
- * For agents, combines sessions in their A2A network (if any) and sessions from their `RolePlaces`.
+ * For people, reads their `RolePlaces`.
+ * For agents, prioritizes sibling sessions in their own project/parent and board's project, plus their A2A network.
  */
 export async function listSessionsForCaller(
 	host: ServerHost,
+	board: BoardId,
+	workspace: WorkspaceId,
 	caller: Caller,
 	ctx: Ctx<PiRoamPrincipal>,
 ): Promise<SessionOption[]> {
@@ -277,30 +446,43 @@ export async function listSessionsForCaller(
 		}
 	}
 
-	// 2. For agent callers, also include sessions in the same A2A network (where an orchestrator agent can delegate).
+	// 2. For agent callers, prioritize sibling sessions in the same project/parent and board container, then A2A network.
 	if (caller.kind === "agent") {
 		await host.root(async (root) => {
 			const net = await a2aNetworkOf(caller.session, root);
-			if (net === undefined) return;
-			const list = await root.get(SelectionList, {
-				screen: `${LIST_SCREEN}:${caller.session}`,
-				selection: LiveSessionsSelection.name,
-				workspace: net.place,
-			});
-			try {
-				const watched = await list.list.watch(root);
-				const rows = watched.value.rows;
-				await watched.stop();
-				for (const row of rows.slice(0, SESSIONS_CAP)) {
-					const sid = sessionOf(row.row as WorkspaceId);
-					if (seen.has(sid)) continue;
-					const live = await readLiveSession(sid, root);
-					if (live === undefined) continue;
-					const targetNet = await a2aNetworkOf(sid, root);
-					if (targetNet?.thing === net.thing) seen.set(sid, live);
-				}
-			} finally {
-				list.release();
+			const callerLive = await readLiveSession(caller.session, root);
+			const boardHome = await boardHomeOf(board, workspace, root);
+			const boardContainer = await containerOfWorkspace(boardHome, root);
+
+			// Sibling sessions in the caller's own project/parent (filtered to same A2A network when one is in effect).
+			if (callerLive?.parent) {
+				await collectSessionsUnder({
+					scope: callerLive.parent,
+					screenKey: `${caller.session}:parent`,
+					requiredNetwork: net?.thing,
+					seen,
+					root,
+				});
+			}
+			// Sessions in the board's own project container (if different from caller's parent).
+			if (boardContainer && boardContainer !== callerLive?.parent) {
+				await collectSessionsUnder({
+					scope: boardContainer,
+					screenKey: `${caller.session}:board`,
+					requiredNetwork: net?.thing,
+					seen,
+					root,
+				});
+			}
+			// Other sessions across the caller's A2A network.
+			if (net !== undefined) {
+				await collectSessionsUnder({
+					scope: net.place,
+					screenKey: `${caller.session}:net`,
+					requiredNetwork: net.thing,
+					seen,
+					root,
+				});
 			}
 		}, ctx);
 	}
@@ -309,14 +491,14 @@ export async function listSessionsForCaller(
 	return host.root(async (root) => {
 		const options: SessionOption[] = [];
 		for (const live of seen.values()) {
-			const canMessage = await canCallerMessageSession(caller, live, root);
+			const check = await checkCallerMessageSession(caller, live, root);
 			options.push({
 				session: live.session,
 				name: live.name,
 				parent: live.parent,
 				isPrivate: live.isPrivate,
 				run: live.run,
-				canMessage,
+				canMessage: check.ok,
 			});
 		}
 		options.sort((a, b) => a.name.localeCompare(b.name));
@@ -347,8 +529,9 @@ export async function readAssigneeStatus(
 		if (live === undefined) {
 			return { kind: "gone", session: targetSession, label: fallbackLabel };
 		}
-		const canMessage = await canCallerMessageSession(caller, live, root);
-		let canReadControl = canMessage;
+		const check = await checkCallerMessageSession(caller, live, root);
+		const isSelf = caller.kind === "agent" && caller.session === targetSession;
+		let canReadControl = check.ok || isSelf;
 		if (!canReadControl && caller.kind === "person") {
 			const access = await root.get(SessionAccess, {
 				session: targetSession,
@@ -380,75 +563,185 @@ export async function readAssigneeStatus(
 			name: live.name,
 			isPrivate: live.isPrivate,
 			run: live.run,
-			canMessage,
+			canMessage: check.ok,
 			...(control === undefined ? {} : { control }),
 		};
 	}, ctx);
 }
 
-/** Finds a valid container workspace to spawn a new session in (never a leaf session). */
-async function resolveSpawnContainer(
-	boardWorkspace: WorkspaceId,
-	requested: WorkspaceId | undefined,
-	root: Ctx<PiRoamPrincipal>,
-): Promise<WorkspaceId> {
-	const candidate = requested ?? boardWorkspace;
-	let place: Reference<typeof Workspace>;
-	try {
-		place = await root.get(Workspace, { workspace: candidate });
-	} catch {
-		throw invalid("args", `kanban: workspace ${candidate} is not reachable`, {
-			message: messages.message("errCannotMakeSession"),
-		});
-	}
-	try {
-		const info = await until(place.info, () => true, root);
-		// If the board lives inside a session (a leaf workspace) and no container was explicitly requested,
-		// spawn the sibling session inside the session's parent container.
-		if (info.kind === SessionWorkspace.name) {
-			if (requested !== undefined) {
-				throw invalid("args", "kanban: cannot spawn a session inside another session; pick a project or Global", {
-					message: messages.message("errCannotMakeSession"),
-				});
-			}
-			if (info.parent === null) {
-				throw invalid("args", "kanban: this session has no parent workspace to spawn a sibling session in", {
-					message: messages.message("errCannotMakeSession"),
-				});
-			}
-			return info.parent;
-		}
-		return info.workspace;
-	} finally {
-		place.release();
-	}
-}
+/**
+ * Resolves the container workspace for spawning a plain new Roam session and enforces authorization:
+ * - Persons must hold Make for `SessionWorkspace` at `container` (and Admin if `shared: false`).
+ * - Agents (already holding `write` on the board!) may spawn a sibling session in their own parent workspace
+ *   (e.g. their Project) OR in the board's home container workspace (e.g. the Project owning the board), OR in
+ *   any workspace where they explicitly hold Make for `SessionWorkspace`. Requesting `shared: false` still requires Admin.
+ */
+async function resolveAndAuthorizeSpawnContainer(args: {
+	readonly caller: Caller;
+	readonly boardHome: WorkspaceId;
+	readonly requested: WorkspaceId | undefined;
+	readonly shared: boolean;
+	readonly root: Ctx<PiRoamPrincipal>;
+}): Promise<WorkspaceId> {
+	const { caller, boardHome, requested, shared, root } = args;
+	const boardHomeContainer = await containerOfWorkspace(boardHome, root);
+	const callerParent =
+		caller.kind === "agent" ? ((await readLiveSession(caller.session, root))?.parent ?? null) : null;
 
-/** Verifies `caller` has permission to make a session in `container` (and Private if `shared === false`). */
-async function assertCanMakeSession(
-	caller: Caller,
-	container: WorkspaceId,
-	shared: boolean,
-	root: Ctx<PiRoamPrincipal>,
-): Promise<void> {
-	if (caller.kind === "server") return;
+	let container: WorkspaceId;
+	if (requested !== undefined) {
+		let place: Reference<typeof Workspace>;
+		try {
+			place = await root.get(Workspace, { workspace: requested });
+		} catch {
+			throw invalid("args", `kanban: workspace ${requested} is not reachable`, {
+				message: messages.message("errCannotMakeSession"),
+			});
+		}
+		try {
+			const info = await until(place.info, () => true, root);
+			if (info.kind === SessionWorkspace.name) {
+				// If an agent passes its own session or the board's session, resolve smoothly to its parent container.
+				const isOwnOrBoardSession =
+					(caller.kind === "agent" && info.workspace === caller.session) || info.workspace === boardHome;
+				if (!isOwnOrBoardSession) {
+					throw invalid(
+						"args",
+						"kanban: cannot spawn a session inside another session; pick a project or Global",
+						{
+							message: messages.message("errCannotMakeSession"),
+						},
+					);
+				}
+				if (info.parent === null) {
+					throw invalid("args", "kanban: this session has no parent workspace to spawn a sibling session in", {
+						message: messages.message("errCannotMakeSession"),
+					});
+				}
+				container = info.parent;
+			} else {
+				container = info.workspace;
+			}
+		} finally {
+			place.release();
+		}
+	} else if (caller.kind === "agent") {
+		// Default to the more specific container: if the caller lives inside a project below the board's container
+		// (e.g., Global board, project session), spawn inside the caller's project so project folder/defaults apply.
+		if (callerParent !== null && boardHomeContainer !== null) {
+			const callerAncestors = await workspaceAncestors(callerParent, root);
+			container =
+				callerParent !== boardHomeContainer && callerAncestors.includes(boardHomeContainer)
+					? callerParent
+					: boardHomeContainer;
+		} else {
+			const chosen = callerParent ?? boardHomeContainer;
+			if (chosen === null) {
+				throw invalid("args", "kanban: could not find a container workspace to spawn a session in", {
+					message: messages.message("errCannotMakeSession"),
+				});
+			}
+			container = chosen;
+		}
+	} else {
+		if (boardHomeContainer === null) {
+			throw invalid("args", "kanban: could not find a container workspace to spawn a session in", {
+				message: messages.message("errCannotMakeSession"),
+			});
+		}
+		container = boardHomeContainer;
+	}
+
+	if (caller.kind === "server") return container;
+
 	const things = await root.get(Things, {});
 	const answer = await things.answerOf(
 		{ workspace: container, thing: container, callerKey: callerKeyOf(caller) },
 		root,
 	);
-	if (!answer?.makes?.includes(SessionWorkspace.name)) {
-		throw forbidden(`kanban: you may not create a session in workspace ${container}`, {
-			message: messages.message("errCannotMakeSession"),
-		});
+	const hasDirectMake = answer?.makes?.includes(SessionWorkspace.name) === true;
+
+	if (caller.kind === "person") {
+		if (!hasDirectMake) {
+			throw forbidden(`kanban: you may not create a session in workspace ${container}`, {
+				message: messages.message("errCannotMakeSession"),
+			});
+		}
+		if (!shared && !answer?.ticks.includes("share")) {
+			throw forbidden(
+				`kanban: creating a Private session in ${container} needs Admin there (pass shared: true instead)`,
+				{
+					message: messages.message("errCannotMakeSession"),
+				},
+			);
+		}
+		return container;
 	}
-	if (!shared && !answer.ticks.includes("share")) {
+
+	// Agent caller (already holds `write` on the board):
+	// Allowed in their own project/parent container, in the board's own container, or wherever they have explicit Make.
+	const allowedForAgent =
+		hasDirectMake ||
+		(callerParent !== null && container === callerParent) ||
+		(boardHomeContainer !== null && container === boardHomeContainer);
+
+	if (!allowedForAgent) {
 		throw forbidden(
-			`kanban: creating a Private session in ${container} needs Admin there (pass shared: true instead)`,
+			`kanban: agents on this board may spawn sessions in their own project/workspace or the board's workspace, not in ${container} (omit workspace to spawn in the default project)`,
 			{
 				message: messages.message("errCannotMakeSession"),
 			},
 		);
+	}
+	if (!shared && !answer?.ticks.includes("share")) {
+		throw forbidden(
+			`kanban: creating a Private session in ${container} requires Admin there; omit shared or pass shared: true`,
+			{
+				message: messages.message("errCannotMakeSession"),
+			},
+		);
+	}
+	return container;
+}
+
+/**
+ * Ensures `targetSession`'s agent has `write` access to `board` so it can read, move, and comment on its delegated card.
+ * If the board lives in a shared project above `targetSession`, `targetSession` already inherits `write`;
+ * if the board lives inside another session or separate workspace, grants `participant` on `board` at `boardHome`.
+ */
+async function ensureAssigneeBoardAccess(
+	things: Reference<typeof Things>,
+	board: BoardId,
+	boardHome: WorkspaceId,
+	targetSession: SessionId,
+	root: Ctx<PiRoamPrincipal>,
+): Promise<void> {
+	const key = callerKeyOf({ kind: "agent", session: targetSession });
+	const [atTarget, atHome] = await Promise.all([
+		things.answerOf({ workspace: targetSession, thing: board, callerKey: key }, root),
+		things.answerOf({ workspace: boardHome, thing: board, callerKey: key }, root),
+	]);
+	if (atTarget?.ticks.includes("write") || atHome?.ticks.includes("write")) return;
+
+	try {
+		const homePlace = await root.get(Workspace, { workspace: boardHome });
+		try {
+			const share = withTicks(homePlace, "share");
+			if (share !== undefined) {
+				await share.setRole(
+					{
+						thing: board,
+						party: { kind: "agent", session: targetSession },
+						role: "participant",
+					},
+					root,
+				);
+			}
+		} finally {
+			homePlace.release();
+		}
+	} catch {
+		// Best-effort: if the board's place doesn't accept a thing role row, ignore.
 	}
 }
 
@@ -549,7 +842,8 @@ async function deliverToSession(args: {
 
 /**
  * Delegates a card to either an existing Roam session or a freshly spawned plain Roam session,
- * updates the card's assignee (and optional column), and optionally notifies the session.
+ * updates the card's assignee (and optional column), ensures the assigned session can write the board,
+ * and optionally notifies the session.
  */
 export async function delegateCardAction(args: {
 	readonly host: ServerHost;
@@ -561,16 +855,20 @@ export async function delegateCardAction(args: {
 	readonly ctx: Ctx<PiRoamPrincipal>;
 }): Promise<DelegateResult> {
 	const { host, store, board, workspace, caller, input, ctx } = args;
-	const notify = input.notify ?? true;
+	const wantNotify = input.notify ?? true;
 	const { card: existingCard } = await store.readCard({ board, cardId: input.cardId }, ctx);
 	const { columns } = await store.readBoard({ board, includeArchived: true }, ctx);
+
+	const boardHome = await host.root((root) => boardHomeOf(board, workspace, root), ctx);
 
 	let targetSession: SessionId;
 	let sessionName: string;
 	let spawned = false;
+	let skipSelfNotify = false;
 
 	if (input.target.kind === "existing") {
 		const chosenSession = input.target.session;
+		const isSelf = caller.kind === "agent" && caller.session === chosenSession;
 		const checked = await host.root(async (root) => {
 			const live = await readLiveSession(chosenSession, root);
 			if (live === undefined) {
@@ -578,30 +876,51 @@ export async function delegateCardAction(args: {
 					message: messages.message("errSessionGone"),
 				});
 			}
-			const allowed = await canCallerMessageSession(caller, live, root);
-			return { live, allowed };
+			const check: MessageCheck = isSelf ? { ok: true } : await checkCallerMessageSession(caller, live, root);
+			if (wantNotify && !check.ok) {
+				throw forbidden(check.reason, { message: messages.message("errCannotSend") });
+			}
+			if (!isSelf) {
+				const things = await root.get(Things, {});
+				await ensureAssigneeBoardAccess(things, board, boardHome, live.session, root);
+			}
+			return live;
 		}, ctx);
-		if (notify && !checked.allowed) {
-			throw forbidden(`kanban: you cannot message session ${chosenSession}`, {
-				message: messages.message("errCannotSend"),
-			});
-		}
-		targetSession = checked.live.session;
-		sessionName = checked.live.name;
+		targetSession = checked.session;
+		sessionName = checked.name;
+		skipSelfNotify = isSelf;
 	} else {
 		const target = input.target;
 		const shared = target.shared ?? true;
 		const desiredName = (target.name ?? existingCard.title).trim().slice(0, 200) || "Delegated task";
 		const created = await host.root(async (root) => {
-			const container = await resolveSpawnContainer(workspace, target.workspace, root);
-			await assertCanMakeSession(caller, container, shared, root);
+			const container = await resolveAndAuthorizeSpawnContainer({
+				caller,
+				boardHome,
+				requested: target.workspace,
+				shared,
+				root,
+			});
 			const things = await root.get(Things, {});
+			// Use plugin identity for agent-initiated spawns so `SessionWorkspace`'s `startLocation` runs as trusted
+			// server code and inherits the project's configured folder & machine defaults instead of failing the agent's
+			// parent-level machine check and starting in `nowhere`.
 			const by =
 				caller.kind === "person"
 					? ({ kind: "person", person: caller.person } as const)
-					: caller.kind === "agent"
-						? ({ kind: "agent", session: caller.session } as const)
-						: ({ kind: "plugin", plugin: kanbanPlugin.name, name: "Kanban" } as const);
+					: ({ kind: "plugin", plugin: kanbanPlugin.name, name: "Kanban" } as const);
+
+			// If no explicit model was supplied and the container's SessionDefaults has no default model,
+			// fall back to the calling session's model so the spawned session can run right away.
+			let resolvedModel = target.model;
+			if (resolvedModel === undefined && caller.kind === "agent") {
+				const defaults = await nearestDefaults(container, root);
+				if (defaults.model === null) {
+					const fallbackModel = await sessionModelOf(caller.session, root);
+					if (fallbackModel !== null) resolvedModel = fallbackModel;
+				}
+			}
+
 			const { workspace: newWs } = await makeWorkspace(
 				things,
 				SessionWorkspace,
@@ -610,7 +929,7 @@ export async function delegateCardAction(args: {
 					name: desiredName,
 					input: {
 						shared,
-						...(target.model === undefined ? {} : { model: target.model }),
+						...(resolvedModel === undefined ? {} : { model: resolvedModel }),
 					},
 					by,
 				},
@@ -625,34 +944,7 @@ export async function delegateCardAction(args: {
 					// Agent-to-agent plugin may be off; spawning still succeeds.
 				}
 			}
-			// Grant the new session's agent write access to the board if it does not already inherit write access
-			// (e.g., if the board lives in a sibling session or restricted place).
-			const boardAccess = await things.answerOf(
-				{ workspace, thing: board, callerKey: callerKeyOf({ kind: "agent", session: newSession }) },
-				root,
-			);
-			if (!boardAccess?.ticks.includes("write")) {
-				try {
-					const boardPlace = await root.get(Workspace, { workspace });
-					try {
-						const share = withTicks(boardPlace, "share");
-						if (share !== undefined) {
-							await share.setRole(
-								{
-									thing: board,
-									party: { kind: "agent", session: newSession },
-									role: "participant",
-								},
-								root,
-							);
-						}
-					} finally {
-						boardPlace.release();
-					}
-				} catch {
-					// Best-effort: if the board's place doesn't accept a thing role row, ignore.
-				}
-			}
+			await ensureAssigneeBoardAccess(things, board, boardHome, newSession, root);
 			return { session: newSession, name: desiredName };
 		}, ctx);
 		targetSession = created.session;
@@ -682,7 +974,9 @@ export async function delegateCardAction(args: {
 	let notified = false;
 	let note: string | undefined;
 
-	if (notify) {
+	if (wantNotify && skipSelfNotify) {
+		note = "Assigned to your own session (skipped self-notification).";
+	} else if (wantNotify) {
 		const columnName = columns.find((c) => c.id === assignedCard.columnId)?.name ?? "";
 		const boardName = await host.root((root) => boardNameOf(board, root), ctx);
 		const text = formatDelegationPrompt({
@@ -701,7 +995,7 @@ export async function delegateCardAction(args: {
 				caller,
 				entryData: {
 					board,
-					boardWorkspace: workspace,
+					boardWorkspace: boardHome,
 					boardName,
 					cardId: assignedCard.id,
 					cardTitle: assignedCard.title,
@@ -755,20 +1049,23 @@ export async function notifyAssigneeAction(args: {
 	const { columns } = await store.readBoard({ board, includeArchived: true }, ctx);
 	const columnName = columns.find((c) => c.id === card.columnId)?.name ?? "";
 
-	const { boardName } = await host.root(async (root) => {
+	const { boardName, boardHome } = await host.root(async (root) => {
 		const live = await readLiveSession(targetSession, root);
 		if (live === undefined) {
 			throw invalid("args", `kanban: session ${targetSession} is archived, removed, or not found`, {
 				message: messages.message("errSessionGone"),
 			});
 		}
-		const allowed = await canCallerMessageSession(caller, live, root);
-		if (!allowed) {
-			throw forbidden(`kanban: you cannot message session ${targetSession}`, {
+		const check = await checkCallerMessageSession(caller, live, root);
+		if (!check.ok) {
+			throw forbidden(check.reason, {
 				message: messages.message("errCannotSend"),
 			});
 		}
-		return { boardName: await boardNameOf(board, root) };
+		return {
+			boardName: await boardNameOf(board, root),
+			boardHome: await boardHomeOf(board, workspace, root),
+		};
 	}, ctx);
 
 	const text = formatNudgePrompt({
@@ -786,7 +1083,7 @@ export async function notifyAssigneeAction(args: {
 		caller,
 		entryData: {
 			board,
-			boardWorkspace: workspace,
+			boardWorkspace: boardHome,
 			boardName,
 			cardId: card.id,
 			cardTitle: card.title,
