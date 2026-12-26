@@ -1,0 +1,612 @@
+/*
+ * Styles for the Kanban board view, card detail sheet, column editor, app shell, and transcript entry.
+ * Uses Elanor semantic design tokens exclusively so light & dark themes, spacing, and typography stay native.
+ */
+
+.boardView {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-block-size: 0;
+	min-inline-size: 0;
+	gap: var(--semantic-dimension-space-gap-small);
+	padding-block-end: var(--semantic-dimension-space-padding-small);
+}
+
+.toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-small);
+	padding-block: var(--semantic-dimension-space-padding-x-small);
+	padding-inline: var(--semantic-dimension-space-padding-medium);
+	border-block-end: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	background-color: var(--semantic-color-background-canvas);
+}
+
+.toolbarGroup {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	min-inline-size: 0;
+}
+
+.searchWrap {
+	min-inline-size: 11rem;
+	max-inline-size: 18rem;
+	flex: 1 1 11rem;
+}
+
+.filterRow {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+}
+
+.columnsScroll {
+	display: flex;
+	flex: 1;
+	align-items: flex-start;
+	gap: var(--semantic-dimension-space-gap-medium);
+	overflow-x: auto;
+	overflow-y: hidden;
+	padding-inline: var(--semantic-dimension-space-padding-medium);
+	padding-block: var(--semantic-dimension-space-padding-small);
+	min-block-size: 0;
+}
+
+.column {
+	display: flex;
+	flex-direction: column;
+	flex: 0 0 18.5rem;
+	max-block-size: 100%;
+	min-block-size: 10rem;
+	background-color: var(--semantic-color-background-surface);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-medium);
+	transition: border-color var(--semantic-transition-feedback);
+}
+
+.column[data-drag-over="true"] {
+	border-color: var(--semantic-color-border-information);
+	background-color: var(--semantic-color-background-fill-ghost-information);
+}
+
+.columnHeader {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	padding-block: var(--semantic-dimension-space-padding-x-small);
+	padding-inline: var(--semantic-dimension-space-padding-small);
+	border-block-end: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+}
+
+.columnTitleRow {
+	display: flex;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	min-inline-size: 0;
+}
+
+.columnTitle {
+	font: var(--semantic-typography-ui-primary);
+	font-weight: var(--semantic-font-weight-ui-emphasis);
+	color: var(--semantic-color-text-primary);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.columnCount {
+	font: var(--semantic-typography-ui-tertiary);
+	color: var(--semantic-color-text-secondary);
+	padding-block: 0.1rem;
+	padding-inline: var(--semantic-dimension-space-padding-xx-small);
+	border-radius: var(--semantic-dimension-radius-full);
+	background-color: var(--semantic-color-background-fill-secondary);
+}
+
+.columnCount[data-over-wip="true"] {
+	color: var(--semantic-color-text-on-secondary-fill-negative);
+	background-color: var(--semantic-color-background-fill-secondary-negative);
+}
+
+.columnBody {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	padding: var(--semantic-dimension-space-padding-x-small);
+	overflow-y: auto;
+	min-block-size: 4rem;
+}
+
+.columnEmpty {
+	font: var(--semantic-typography-ui-secondary);
+	color: var(--semantic-color-text-secondary);
+	padding: var(--semantic-dimension-space-padding-small);
+	text-align: center;
+}
+
+.quickAdd {
+	padding: var(--semantic-dimension-space-padding-x-small);
+	border-block-start: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+}
+
+.quickAddForm {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+}
+
+.card {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+	padding: var(--semantic-dimension-space-padding-small);
+	background-color: var(--semantic-color-background-canvas);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-default);
+	text-align: start;
+	cursor: pointer;
+	transition:
+		border-color var(--semantic-transition-feedback),
+		background-color var(--semantic-transition-feedback);
+}
+
+@media (hover: hover) {
+	.card:hover {
+		border-color: var(--semantic-color-border-primary);
+		background-color: var(--semantic-color-background-fill-ghost-hover);
+	}
+}
+
+.card:focus-visible {
+	outline: var(--semantic-dimension-border-width-focus-ring) solid var(--semantic-color-focus-ring);
+	outline-offset: 1px;
+}
+
+.card[data-blocked="true"] {
+	border-inline-start: var(--semantic-dimension-border-width-large) solid var(--semantic-color-border-negative);
+}
+
+.card[data-priority="urgent"]:not([data-blocked="true"]) {
+	border-inline-start: var(--semantic-dimension-border-width-large) solid var(--semantic-color-border-warning);
+}
+
+.card[data-dragging="true"] {
+	opacity: var(--semantic-number-opacity-dragging);
+}
+
+.card[data-archived="true"] {
+	opacity: var(--semantic-number-opacity-disabled);
+}
+
+.cardHeader {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-x-small);
+}
+
+.cardTitleButton {
+	appearance: none;
+	border: none;
+	background: none;
+	padding: 0;
+	margin: 0;
+	flex: 1;
+	min-inline-size: 0;
+	text-align: start;
+	font: var(--semantic-typography-ui-primary);
+	font-weight: var(--semantic-font-weight-ui-emphasis);
+	color: var(--semantic-color-text-primary);
+	cursor: pointer;
+	word-break: break-word;
+}
+
+.cardPreview {
+	font: var(--semantic-typography-ui-secondary);
+	color: var(--semantic-color-text-secondary);
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+	word-break: break-word;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.cardMeta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+	margin-block-start: var(--semantic-dimension-space-gap-xx-small);
+}
+
+.cardFoot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	margin-block-start: var(--semantic-dimension-space-gap-xx-small);
+	font: var(--semantic-typography-ui-tertiary);
+	color: var(--semantic-color-text-secondary);
+}
+
+.cardAssigneeLink {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+	color: var(--semantic-color-text-link);
+	text-decoration: none;
+	min-inline-size: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.cardAssigneeLink:hover {
+	text-decoration: underline;
+}
+
+.cardMoveButtons {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.125rem;
+}
+
+.runDot {
+	inline-size: 0.5rem;
+	block-size: 0.5rem;
+	border-radius: var(--semantic-dimension-radius-full);
+	flex-shrink: 0;
+	background-color: var(--semantic-color-border-primary);
+}
+
+.runDot[data-run="busy"] {
+	background-color: var(--semantic-color-icon-information);
+}
+
+.runDot[data-run="failed"] {
+	background-color: var(--semantic-color-icon-negative);
+}
+
+.runDot[data-run="idle"] {
+	background-color: var(--semantic-color-icon-positive);
+}
+
+.runDot[data-run="stopped"] {
+	background-color: var(--semantic-color-icon-secondary);
+}
+
+.sheetBody {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-medium);
+	padding-block-end: var(--semantic-dimension-space-padding-medium);
+}
+
+.sectionBox {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-small);
+	padding: var(--semantic-dimension-space-padding-small);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-medium);
+	background-color: var(--semantic-color-background-surface);
+}
+
+.sectionTitle {
+	font: var(--semantic-typography-ui-label);
+	font-weight: var(--semantic-font-weight-ui-emphasis);
+	color: var(--semantic-color-text-secondary);
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+}
+
+.fieldGrid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.select {
+	inline-size: 100%;
+	min-block-size: var(--semantic-dimension-size-medium);
+	padding-inline: var(--semantic-dimension-space-control-padding-inline-small);
+	padding-block: var(--semantic-dimension-space-control-padding-block-small);
+	font: var(--semantic-typography-ui-primary);
+	color: var(--semantic-color-text-primary);
+	background-color: var(--semantic-color-background-canvas);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-primary);
+	border-radius: var(--semantic-dimension-radius-default);
+}
+
+.rowActions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.rowActionsEnd {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: var(--semantic-dimension-space-gap-x-small);
+}
+
+.commentList {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+.commentItem {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+	padding: var(--semantic-dimension-space-padding-x-small) var(--semantic-dimension-space-padding-small);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-default);
+	background-color: var(--semantic-color-background-canvas);
+}
+
+.commentMeta {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	font: var(--semantic-typography-ui-tertiary);
+	color: var(--semantic-color-text-secondary);
+}
+
+.commentBody {
+	font: var(--semantic-typography-ui-primary);
+	color: var(--semantic-color-text-primary);
+	white-space: pre-wrap;
+	word-break: break-word;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.assigneeCard {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-small);
+	padding: var(--semantic-dimension-space-padding-x-small) var(--semantic-dimension-space-padding-small);
+	border-radius: var(--semantic-dimension-radius-default);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	background-color: var(--semantic-color-background-canvas);
+}
+
+.assigneeInfo {
+	display: flex;
+	flex-direction: column;
+	gap: 0.125rem;
+	min-inline-size: 0;
+}
+
+.assigneeNameRow {
+	display: flex;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	font: var(--semantic-typography-ui-primary);
+	font-weight: var(--semantic-font-weight-ui-emphasis);
+}
+
+.muted {
+	font: var(--semantic-typography-ui-secondary);
+	color: var(--semantic-color-text-secondary);
+}
+
+.mutedSmall {
+	font: var(--semantic-typography-ui-tertiary);
+	color: var(--semantic-color-text-secondary);
+}
+
+.checkboxLabel {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	font: var(--semantic-typography-ui-primary);
+	color: var(--semantic-color-text-primary);
+	cursor: pointer;
+}
+
+.columnEditorRow {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	padding: var(--semantic-dimension-space-padding-x-small);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-default);
+	background-color: var(--semantic-color-background-canvas);
+}
+
+.columnEditorName {
+	flex: 1 1 10rem;
+	min-inline-size: 0;
+}
+
+.columnEditorWip {
+	inline-size: 5.5rem;
+}
+
+/* Standalone Kanban App shell */
+.appShell {
+	display: flex;
+	flex: 1;
+	min-block-size: 0;
+	min-inline-size: 0;
+	block-size: 100%;
+	background-color: var(--semantic-color-background-canvas);
+}
+
+.appSidebar {
+	display: flex;
+	flex-direction: column;
+	inline-size: 17rem;
+	flex-shrink: 0;
+	border-inline-end: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	background-color: var(--semantic-color-background-surface);
+	min-block-size: 0;
+}
+
+.appSidebarHeader {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-small);
+	padding: var(--semantic-dimension-space-padding-small) var(--semantic-dimension-space-padding-medium);
+	border-block-end: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+}
+
+.appSidebarList {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+	overflow-y: auto;
+	padding: var(--semantic-dimension-space-padding-x-small);
+	margin: 0;
+	list-style: none;
+}
+
+.boardNavLink {
+	display: flex;
+	flex-direction: column;
+	gap: 0.125rem;
+	padding: var(--semantic-dimension-space-padding-x-small) var(--semantic-dimension-space-padding-small);
+	border-radius: var(--semantic-dimension-radius-default);
+	text-decoration: none;
+	color: var(--semantic-color-text-primary);
+	transition: background-color var(--semantic-transition-feedback);
+}
+
+.boardNavLink:hover {
+	background-color: var(--semantic-color-background-fill-ghost-hover);
+}
+
+.boardNavLink[data-active="true"] {
+	background-color: var(--semantic-color-background-fill-selected);
+	font-weight: var(--semantic-font-weight-ui-selected);
+}
+
+.boardNavTitle {
+	font: var(--semantic-typography-ui-primary);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.boardNavMeta {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	font: var(--semantic-typography-ui-tertiary);
+	color: var(--semantic-color-text-secondary);
+}
+
+.appMain {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-block-size: 0;
+	min-inline-size: 0;
+	overflow: hidden;
+}
+
+.appOverview {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-medium);
+	padding: var(--semantic-dimension-space-padding-large);
+	overflow-y: auto;
+}
+
+.boardGrid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+	gap: var(--semantic-dimension-space-gap-medium);
+}
+
+.boardTile {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	padding: var(--semantic-dimension-space-padding-medium);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-medium);
+	background-color: var(--semantic-color-background-surface);
+	text-decoration: none;
+	color: var(--semantic-color-text-primary);
+	transition: border-color var(--semantic-transition-feedback);
+}
+
+.boardTile:hover {
+	border-color: var(--semantic-color-border-primary);
+}
+
+/* Transcript delegation entry card */
+.delegationEntry {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	padding: var(--semantic-dimension-space-padding-small);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-default);
+	background-color: var(--semantic-color-background-surface);
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.delegationHead {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-x-small);
+}
+
+.delegationMessage {
+	font: var(--semantic-typography-ui-primary);
+	color: var(--semantic-color-text-primary);
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+@media (width < 48rem) {
+	.appShell {
+		flex-direction: column;
+	}
+	.appSidebar {
+		inline-size: 100%;
+		max-block-size: 14rem;
+		border-inline-end: none;
+		border-block-end: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	}
+	.columnsScroll {
+		scroll-snap-type: x proximity;
+	}
+	.column {
+		flex: 0 0 84vw;
+		scroll-snap-align: start;
+	}
+}
