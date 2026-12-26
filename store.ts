@@ -104,6 +104,16 @@ const Comments = kanbanPlugin.table("comments", {
 	indexes: { by_card_time: ["board", "cardId", "createdAt", "id"] },
 });
 
+/** Sessions spawned by Kanban whose A2A inbox was explicitly opened (so peers can keep messaging even if Private). */
+const OpenedSessions = kanbanPlugin.table("opened-sessions", {
+	version: 1,
+	columns: {
+		session: SessionId,
+		at: EpochMs,
+	},
+	key: ["session"],
+});
+
 const columnsOf = (board: BoardId) =>
 	query(Columns)
 		.where((r) => eq(r.board, board))
@@ -209,6 +219,7 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 		const columns = self.table(Columns);
 		const cards = self.table(Cards);
 		const comments = self.table(Comments);
+		const openedSessions = self.table(OpenedSessions);
 
 		const allColumns = async (tx: Tx, board: BoardId) =>
 			(await tx.page(columns, columnsOf(board), COLUMNS_MAX + 5)).items;
@@ -668,6 +679,21 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 					tx.deleteWhere(comments, (r) => eq(r.board, board));
 					tx.deleteWhere(cards, (r) => eq(r.board, board));
 					tx.deleteWhere(columns, (r) => eq(r.board, board));
+					return null;
+				}, ctx),
+
+			markInboxOpen: ({ session }, ctx) =>
+				self.tx(async (tx) => {
+					tx.put(openedSessions, { session, at: epochNow() });
+					return null;
+				}, ctx),
+
+			isInboxOpen: ({ session }, ctx) =>
+				self.tx(async (tx) => (await tx.get(openedSessions, { session })) !== undefined, ctx),
+
+			forgetSession: ({ session }, ctx) =>
+				self.tx(async (tx) => {
+					tx.delete(openedSessions, { session });
 					return null;
 				}, ctx),
 		};

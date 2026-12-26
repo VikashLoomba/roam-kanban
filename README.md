@@ -36,7 +36,8 @@ Available to agents behind Code Mode:
 - `comment({ board, cardId, body })`
 - `sessions({ board })` — list live Roam sessions available for delegation, with run status and whether you can message them
 - `delegate({ board, cardId, target, instructions?, notify?, steer?, moveToColumnId?, requestId? })`
-  - `target: { kind: "existing", session }` or `{ kind: "spawn", workspace?, name?, model?, shared? }`
+  - `target: { kind: "existing", session }` or `{ kind: "spawn", workspace?, name?, model?, location?, shared? }`
+  - `location` (optional on `spawn`): `{ kind: "folder", location: { machine, folder } }`, `{ kind: "scratch", machine }`, or `null` (scratch folder on This device); omit to inherit workspace/session defaults.
 - `unassign({ board, cardId })`
 - `notify({ board, cardId, message, steer?, recordAsComment?, requestId? })` — send a follow-up message directly to the assigned session
 - `assignee_status({ board, cardId, entries? })` — check the assigned session's live run state and optionally its recent answers

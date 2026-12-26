@@ -67,7 +67,7 @@ const INSTRUCTIONS = [
 	"Use `add_card`, `update_card`, `move_card`, `comment`, and `delete_card` to keep work status accurate as tasks progress.",
 	"Orchestration & delegation:",
 	"- `sessions` lists live Roam sessions you can delegate to, with their current run state (`idle` / `busy` / `failed` / `stopped`) and whether you can message them.",
-	'- `delegate` assigns a card to either an existing session (`{ kind: "existing", session }`) or spawns a plain new Roam session (`{ kind: "spawn", name?, workspace?, model?, shared? }`). When spawning, omit `workspace` and `shared` to create a normal shared session right in your current project (inheriting the project\'s folder and defaults—no extra project role needed). Optionally moves the card to a column and sends the card context + instructions directly to that agent.',
+	'- `delegate` assigns a card to either an existing session (`{ kind: "existing", session }`) or spawns a plain new Roam session (`{ kind: "spawn", name?, workspace?, model?, location?, shared? }`). When spawning, omit `workspace` and `shared` to create a normal shared session right in your current project (inheriting the project\'s folder and defaults—no extra project role needed), or pass `location` (`{ kind: "folder", location: { machine, folder } }`, `{ kind: "scratch", machine }`, or `null`) to override the spawned session\'s working directory. Optionally moves the card to a column and sends the card context + instructions directly to that agent.',
 	"- `assignee_status` checks the live run state and recent answers (`entries`) of whichever agent session is assigned to a card.",
 	"- `notify` sends a follow-up message directly to the agent session assigned to a card (and logs it as a card comment by default).",
 	"- `unassign` clears a card's assignee without stopping or archiving the session.",
@@ -379,8 +379,9 @@ function delegateCard() {
 		name: "delegate",
 		description:
 			`Delegates a Kanban card (${BOARD_FROM}) to an existing Roam session (\`target: { kind: "existing", session }\`) ` +
-			`or spawns a plain new Roam session (\`target: { kind: "spawn", name?, workspace?, model?, shared? }\`). ` +
+			`or spawns a plain new Roam session (\`target: { kind: "spawn", name?, workspace?, model?, location?, shared? }\`). ` +
 			"When spawning, omit `workspace` to create the new session in your current project/board workspace with its folder and defaults (no Admin/Editor role on the project required), and leave `shared` omitted/true unless you are Admin there. " +
+			'Optional `location` overrides where the spawned session works: `{ kind: "folder", location: { machine, folder } }`, `{ kind: "scratch", machine }`, or `null` (scratch folder on This device); omit `location` to inherit workspace/session defaults. ' +
 			"Optionally moves the card to `moveToColumnId` and sends the card context + `instructions` to the assigned agent (`notify: true` by default).",
 		parameters: obj({
 			board: BoardId,

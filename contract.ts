@@ -26,7 +26,12 @@ import {
 	viewer,
 	WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
-import { ControlAnswer, ModelChoiceOrNull, SAID_MAX } from "@earendil-works/pi-roam/v1/sessions";
+import {
+	ControlAnswer,
+	LocationChoiceInputOrNull,
+	ModelChoiceOrNull,
+	SAID_MAX,
+} from "@earendil-works/pi-roam/v1/sessions";
 import { messages } from "./messages.ts";
 import { kanbanPlugin } from "./plugin.ts";
 
@@ -215,6 +220,45 @@ export const MOVE_CARD_FIELDS = {
 export const MoveCardInput = obj(MOVE_CARD_FIELDS);
 export type MoveCardInput = Static<typeof MoveCardInput>;
 
+/** Delegation target shape in v1 (before `location` on `spawn`). Kept for `BoardKindV1` contract history. */
+const DelegateTargetV1 = union([
+	obj({
+		kind: lit("existing"),
+		session: described(SessionId, "Existing live Roam session id to assign."),
+	}),
+	obj({
+		kind: lit("spawn"),
+		workspace: opt(
+			described(
+				WorkspaceId,
+				"Container workspace where the new session will be created (defaults to the board's place or its parent if the board lives in a session).",
+			),
+		),
+		name: opt(described(str({ min: 1, max: 200 }), "Name for the new session (defaults to the card title).")),
+		model: opt(ModelChoiceOrNull),
+		shared: opt(
+			described(
+				bool(),
+				"Whether the new session is shared (default: true so owner and board collaborators can view it).",
+			),
+		),
+	}),
+]);
+
+const DelegateCardInputV1 = obj({
+	cardId: described(CardId, "The card's id."),
+	target: DelegateTargetV1,
+	instructions: opt(described(str({ max: 16_000 }), "Extra task instructions included in the delegation message.")),
+	notify: opt(described(bool(), "Whether to send a delegation message to the assigned session (default: true).")),
+	steer: opt(
+		described(bool(), "When notifying a busy session, steer its active run instead of queuing as follow-up."),
+	),
+	moveToColumnId: opt(
+		described(ColumnId, "Optional column id to move the card into upon delegation (e.g. Todo or In Progress)."),
+	),
+	requestId: opt(described(str({ min: 1, max: 160 }), "Idempotency key so retried notifications deliver once.")),
+});
+
 /** Delegation mode: assign an existing session or spawn a plain new Roam session. */
 export const DelegateTarget = union([
 	obj({
@@ -231,6 +275,12 @@ export const DelegateTarget = union([
 		),
 		name: opt(described(str({ min: 1, max: 200 }), "Name for the new session (defaults to the card title).")),
 		model: opt(ModelChoiceOrNull),
+		location: opt(
+			described(
+				LocationChoiceInputOrNull,
+				'Where the spawned session works: `{ kind: "folder", location: { machine, folder } }`, `{ kind: "scratch", machine }`, or `null` (scratch folder on This device). Omit to inherit workspace/session defaults.',
+			),
+		),
 		shared: opt(
 			described(
 				bool(),
@@ -304,11 +354,8 @@ export const BoardView = kanbanPlugin.view("board");
 /** The Kanban standalone app id (`vikash.kanban.app`). */
 export const KanbanApp = kanbanPlugin.app("app");
 
-/**
- * A Kanban board thing (`vikash.kanban.board`): place-scoped content holding customizable columns,
- * ordered cards, card comments, and agent-session delegation/communication methods.
- */
-export const BoardKind = kanbanPlugin.thing("board", {
+/** Version 1 of `BoardKind` (before optional `location` on `delegateCard`'s `spawn` target). */
+export const BoardKindV1 = kanbanPlugin.thing("board", {
 	version: 1,
 	make: { atLeast: editor },
 	summary: BoardSummary,
@@ -339,7 +386,7 @@ export const BoardKind = kanbanPlugin.thing("board", {
 		deleteCard: method(obj({ cardId: CardId }), nul()),
 		addComment: method(obj({ cardId: CardId, body: str({ min: 1, max: COMMENT_MAX }) }), KanbanComment),
 		/** Assigns an existing session or spawns a plain new session, and optionally notifies it with card context. */
-		delegateCard: method(DelegateCardInput, DelegateResult),
+		delegateCard: method(DelegateCardInputV1, DelegateResult),
 		/** Clears the card's assignee (does not archive or stop the session). */
 		unassignCard: method(obj({ cardId: CardId }), KanbanCard),
 		/** Sends a message to the session assigned to a card. */
@@ -395,6 +442,12 @@ export const BoardKind = kanbanPlugin.thing("board", {
 		columns: opt(arr(str({ min: 1, max: COLUMN_NAME_MAX }), { min: 1, max: COLUMNS_MAX })),
 	}),
 });
+
+/**
+ * A Kanban board thing (`vikash.kanban.board`, v2): place-scoped content holding customizable columns,
+ * ordered cards, card comments, and agent-session delegation/communication methods (with optional `location` on spawn).
+ */
+export const BoardKind = BoardKindV1.evolve((e) => e.args("delegateCard", DelegateCardInput));
 
 /** A Kanban board's typed thing id. */
 export type BoardId = IdOf<typeof BoardKind>;

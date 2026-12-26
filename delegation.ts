@@ -31,10 +31,12 @@ import { MessagesKind } from "@earendil-works/pi-roam/v1/agent-to-agent";
 import type { InputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import { makeWorkspace, People, SessionAccess, setRowFacts, Things } from "@earendil-works/pi-roam/v1/server";
 import { setSessionInbox } from "@earendil-works/pi-roam/v1/server/agent-to-agent";
+import { checkMachine, machineAnswer } from "@earendil-works/pi-roam/v1/server/environments";
 import { nearestDefaults } from "@earendil-works/pi-roam/v1/server/sessions";
 import {
 	AgentKind,
 	type ControlAnswer,
+	type LocationChoiceInputOrNull,
 	type ModelChoiceOrNull,
 	SAID_MAX,
 	SessionControl,
@@ -302,6 +304,7 @@ type MessageCheck = { readonly ok: true } | { readonly ok: false; readonly reaso
 async function checkCallerMessageSession(
 	caller: Caller,
 	target: LiveSessionInfo,
+	store: Reference<typeof KanbanStore>,
 	root: Ctx<PiRoamPrincipal>,
 ): Promise<MessageCheck> {
 	if (caller.kind === "server") return { ok: true };
@@ -355,6 +358,10 @@ async function checkCallerMessageSession(
 		};
 	}
 	if (target.isPrivate) {
+		// Sessions spawned with `shared: true` whose board lives outside their ancestor chain receive a direct board role
+		// row, which Roam automatically marks Private while keeping the inbox we explicitly opened while Private.
+		const openedByKanban = await store.isInboxOpen({ session: target.session }, root);
+		if (openedByKanban) return { ok: true };
 		return {
 			ok: false,
 			reason: `kanban: session "${target.name}" (${target.session}) is Private; make it shared, pass notify: false to assign without messaging, or spawn a new shared session`,
@@ -410,6 +417,7 @@ async function collectSessionsUnder(args: {
  */
 export async function listSessionsForCaller(
 	host: ServerHost,
+	store: Reference<typeof KanbanStore>,
 	board: BoardId,
 	workspace: WorkspaceId,
 	caller: Caller,
@@ -491,7 +499,7 @@ export async function listSessionsForCaller(
 	return host.root(async (root) => {
 		const options: SessionOption[] = [];
 		for (const live of seen.values()) {
-			const check = await checkCallerMessageSession(caller, live, root);
+			const check = await checkCallerMessageSession(caller, live, store, root);
 			options.push({
 				session: live.session,
 				name: live.name,
@@ -529,7 +537,7 @@ export async function readAssigneeStatus(
 		if (live === undefined) {
 			return { kind: "gone", session: targetSession, label: fallbackLabel };
 		}
-		const check = await checkCallerMessageSession(caller, live, root);
+		const check = await checkCallerMessageSession(caller, live, store, root);
 		const isSelf = caller.kind === "agent" && caller.session === targetSession;
 		let canReadControl = check.ok || isSelf;
 		if (!canReadControl && caller.kind === "person") {
@@ -705,9 +713,33 @@ async function resolveAndAuthorizeSpawnContainer(args: {
 }
 
 /**
+ * Verifies an explicit `location` passed on `target.kind === "spawn"` is allowed for `caller` on its machine.
+ * - For a person, checks `use` on the machine at `container` (same as `startLocation`).
+ * - For an agent, checks `work` on the machine in the agent's own session (since normal project session agents hold
+ *   `work` on machines through their session rather than having a role row on the parent project workspace).
+ */
+async function assertCanUseSpawnLocation(
+	things: Reference<typeof Things>,
+	caller: Caller,
+	container: WorkspaceId,
+	location: LocationChoiceInputOrNull | undefined,
+	root: Ctx<PiRoamPrincipal>,
+): Promise<void> {
+	if (caller.kind === "server" || location === undefined || location === null) return;
+	const machine = location.kind === "folder" ? location.location.machine : location.machine;
+	const checkAt = caller.kind === "agent" ? caller.session : container;
+	const answer = await machineAnswer(things, checkAt, machine, caller, root);
+	checkMachine(machine, caller, answer);
+}
+
+/**
  * Ensures `targetSession`'s agent has `write` access to `board` so it can read, move, and comment on its delegated card.
- * If the board lives in a shared project above `targetSession`, `targetSession` already inherits `write`;
- * if the board lives inside another session or separate workspace, grants `participant` on `board` at `boardHome`.
+ * Returns `true` if a direct thing-level role row was written outside `targetSession` (which causes Pi Roam's access
+ * layer to mark `targetSession` Private via `closeOutside`).
+ *
+ * Importantly, if `board` lives in a workspace above `targetSession` (like its Project or Global) and is NOT hidden
+ * along the path, `targetSession` ALREADY inherits `Participant` (`write`) via `answerOf(targetSession, board)` and
+ * NO role row is written — so `targetSession` stays cleanly shared (`private: false`).
  */
 async function ensureAssigneeBoardAccess(
 	things: Reference<typeof Things>,
@@ -715,13 +747,13 @@ async function ensureAssigneeBoardAccess(
 	boardHome: WorkspaceId,
 	targetSession: SessionId,
 	root: Ctx<PiRoamPrincipal>,
-): Promise<void> {
+): Promise<boolean> {
 	const key = callerKeyOf({ kind: "agent", session: targetSession });
 	const [atTarget, atHome] = await Promise.all([
 		things.answerOf({ workspace: targetSession, thing: board, callerKey: key }, root),
 		things.answerOf({ workspace: boardHome, thing: board, callerKey: key }, root),
 	]);
-	if (atTarget?.ticks.includes("write") || atHome?.ticks.includes("write")) return;
+	if (atTarget?.ticks.includes("write") || atHome?.ticks.includes("write")) return false;
 
 	try {
 		const homePlace = await root.get(Workspace, { workspace: boardHome });
@@ -736,6 +768,7 @@ async function ensureAssigneeBoardAccess(
 					},
 					root,
 				);
+				return true;
 			}
 		} finally {
 			homePlace.release();
@@ -743,6 +776,7 @@ async function ensureAssigneeBoardAccess(
 	} catch {
 		// Best-effort: if the board's place doesn't accept a thing role row, ignore.
 	}
+	return false;
 }
 
 /** Formats the delegation message delivered to the assigned agent session. */
@@ -876,13 +910,23 @@ export async function delegateCardAction(args: {
 					message: messages.message("errSessionGone"),
 				});
 			}
-			const check: MessageCheck = isSelf ? { ok: true } : await checkCallerMessageSession(caller, live, root);
+			const check: MessageCheck = isSelf ? { ok: true } : await checkCallerMessageSession(caller, live, store, root);
 			if (wantNotify && !check.ok) {
 				throw forbidden(check.reason, { message: messages.message("errCannotSend") });
 			}
 			if (!isSelf) {
 				const things = await root.get(Things, {});
-				await ensureAssigneeBoardAccess(things, board, boardHome, live.session, root);
+				const madePrivateByRole = await ensureAssigneeBoardAccess(things, board, boardHome, live.session, root);
+				// If granting board access flipped an already-shared session to Private via Roam's `closeOutside`,
+				// re-open its A2A inbox while Private so peers in the same network can still communicate with it.
+				if (madePrivateByRole && !live.isPrivate) {
+					try {
+						await setSessionInbox(live.session, "open", root);
+						await store.markInboxOpen({ session: live.session }, root);
+					} catch {
+						// Agent-to-agent plugin may be off.
+					}
+				}
 			}
 			return live;
 		}, ctx);
@@ -902,9 +946,10 @@ export async function delegateCardAction(args: {
 				root,
 			});
 			const things = await root.get(Things, {});
+			await assertCanUseSpawnLocation(things, caller, container, target.location, root);
 			// Use plugin identity for agent-initiated spawns so `SessionWorkspace`'s `startLocation` runs as trusted
-			// server code and inherits the project's configured folder & machine defaults instead of failing the agent's
-			// parent-level machine check and starting in `nowhere`.
+			// server code and inherits the project's configured folder & machine defaults (or places an explicit
+			// `location` validated above) instead of failing the agent's parent-level machine check.
 			const by =
 				caller.kind === "person"
 					? ({ kind: "person", person: caller.person } as const)
@@ -930,21 +975,26 @@ export async function delegateCardAction(args: {
 					input: {
 						shared,
 						...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+						...(target.location === undefined ? {} : { location: target.location }),
 					},
 					by,
 				},
 				root,
 			);
 			const newSession = sessionOf(newWs);
-			// Ensure a newly spawned shared session is reachable by A2A peers when agent-to-agent is active.
+			// Grant board access BEFORE opening the A2A inbox: if the board lives outside the spawned session's
+			// ancestor path (e.g. inside an orchestrator session), adding a thing role row flips `newSession` to
+			// Private (`closeOutside`), which would otherwise invalidate an inbox set while shared! Setting the
+			// inbox afterwards records `whilePrivate` accurately so A2A messaging stays open for peers.
+			const grantedOutside = await ensureAssigneeBoardAccess(things, board, boardHome, newSession, root);
 			if (shared) {
 				try {
 					await setSessionInbox(newSession, "open", root);
+					if (grantedOutside) await store.markInboxOpen({ session: newSession }, root);
 				} catch {
 					// Agent-to-agent plugin may be off; spawning still succeeds.
 				}
 			}
-			await ensureAssigneeBoardAccess(things, board, boardHome, newSession, root);
 			return { session: newSession, name: desiredName };
 		}, ctx);
 		targetSession = created.session;
@@ -1056,7 +1106,7 @@ export async function notifyAssigneeAction(args: {
 				message: messages.message("errSessionGone"),
 			});
 		}
-		const check = await checkCallerMessageSession(caller, live, root);
+		const check = await checkCallerMessageSession(caller, live, store, root);
 		if (!check.ok) {
 			throw forbidden(check.reason, {
 				message: messages.message("errCannotSend"),

@@ -2,6 +2,7 @@
 // selections, and `BoardKind` via `thingServer`.
 import { defineFacet, epochNow } from "@earendil-works/pi-roam/v1";
 import { ServerRuntime, serveSelections, setRowFacts, Things, thingServer } from "@earendil-works/pi-roam/v1/server";
+import { SessionRemoved } from "@earendil-works/pi-roam/v1/server/sessions";
 import { AllBoardsSelection, BoardKind } from "./contract.ts";
 import {
 	delegateCardAction,
@@ -17,11 +18,23 @@ import {
 import { KanbanStore } from "./own.server.ts";
 import { serveStore } from "./store.ts";
 
-export default defineFacet((host) => {
+export default defineFacet((host, self) => {
 	serveStore(host);
 	serveSelections(host, [AllBoardsSelection, LiveSessionsSelection]);
+	// Forget any Kanban-opened session inbox record when a session is permanently removed.
+	self.contribute(SessionRemoved, async (session, ctx) => {
+		await (await ctx.get(KanbanStore, {})).forgetSession({ session }, ctx);
+	});
 
 	thingServer(host, BoardKind, {
+		accepts: {
+			1: {
+				methods: {
+					// v1 callers send the same shape without `location` on `spawn`, which is optional in v2.
+					delegateCard: { args: (old) => old },
+				},
+			},
+		},
 		implement: ({ thing, workspace, caller, self }) => {
 			const store = self.get(KanbanStore, {});
 			const runtime = self.registry(ServerRuntime);
@@ -38,7 +51,9 @@ export default defineFacet((host) => {
 				readCard: ({ cardId }, ctx) => store.readCard({ board: thing, cardId }, ctx),
 
 				listSessions: (_args, ctx) =>
-					listSessionsForCaller(serverHost, thing, workspace, caller, ctx).then((sessions) => ({ sessions })),
+					listSessionsForCaller(serverHost, store, thing, workspace, caller, ctx).then((sessions) => ({
+						sessions,
+					})),
 
 				assigneeStatus: ({ cardId, entries }, ctx) =>
 					readAssigneeStatus(serverHost, store, thing, caller, cardId, entries, ctx),

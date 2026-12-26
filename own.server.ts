@@ -29,9 +29,9 @@ import {
 } from "./contract.ts";
 import { kanbanPlugin } from "./plugin.ts";
 
-/** Local server store holding columns, cards, and comments for all Kanban boards. */
+/** Local server store holding columns, cards, comments, and Kanban-opened session inboxes. */
 export const KanbanStore = kanbanPlugin.local("store", {
-	version: 1,
+	version: 2,
 	params: {},
 	members: {
 		columns: queries(KanbanColumn, {
@@ -102,5 +102,11 @@ export const KanbanStore = kanbanPlugin.local("store", {
 		deleteColumn: method(obj({ board: BoardId, columnId: ColumnId, moveCardsTo: opt(ColumnId) }), BoardSummarySchema),
 		summaryOf: method(obj({ board: BoardId }), BoardSummarySchema),
 		dropBoard: method(obj({ board: BoardId }), nul()),
+		/** Marks a session spawned by Kanban as having an explicitly opened inbox for A2A / Kanban messaging. */
+		markInboxOpen: method(obj({ session: SessionId }), nul()),
+		/** Returns whether Kanban explicitly opened `session`'s inbox. */
+		isInboxOpen: method(obj({ session: SessionId }), bool()),
+		/** Cleans up Kanban's per-session metadata when a session is permanently removed. */
+		forgetSession: method(obj({ session: SessionId }), nul()),
 	},
 });

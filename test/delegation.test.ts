@@ -19,7 +19,8 @@ import {
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
-import { makeThing, makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
+import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
+import { makeThing, makeWorkspace, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import { AgentKind, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	ids,
@@ -539,6 +540,239 @@ describe("Kanban agent tools & session delegation", () => {
 		} finally {
 			await rm(projectDir, { recursive: true, force: true });
 			await rm(otherDir, { recursive: true, force: true });
+		}
+	});
+
+	it("passes optional location on spawn (folder, scratch, null) and preserves shared / A2A messaging", async () => {
+		const owner = await machineOwner(t, context);
+		const pi = await t.host.root(async (root) => (await root.get(Things, {})).pi({}, root), context);
+		const provider = await testModelProvider(
+			t,
+			{ workspace: pi, by: owner, script: ["Working in custom worktree!", "Got follow-up!"] },
+			context,
+		);
+		const model = { provider, model: ids.model("faux-1"), thinking: "off" } as const;
+
+		const projectDir = ids.folder(await mkdtemp(join(tmpdir(), "kanban-proj-"))) as FolderPath;
+		const worktreeDir = ids.folder(await mkdtemp(join(tmpdir(), "kanban-wt-"))) as FolderPath;
+
+		try {
+			const { projectWs, projectBoard, thisDevice } = await t.host.root(async (root) => {
+				const things = await root.get(Things, {});
+				const by = { kind: "person", person: owner.person } as const;
+				const madeProject = await makeWorkspace(
+					things,
+					Project,
+					{ workspace: pi, name: "acme-app", input: { folder: projectDir, model }, by },
+					root,
+				);
+				const rootPlace = await root.get(Workspace, { workspace: pi });
+				await withTicks(rootPlace, "move")!.moveWorkspace(
+					{ workspace: h.session, to: madeProject.workspace },
+					root,
+				);
+				rootPlace.release();
+
+				const madeBoard = await makeThing(
+					things,
+					BoardKind,
+					{ workspace: madeProject.workspace, name: "Project Board", input: {}, by },
+					root,
+				);
+				const deviceRef = await root.get(OneThing, { kind: ThisDevice.name });
+				const deviceId = await until(deviceRef.thing, (v) => v !== "", root);
+				deviceRef.release();
+
+				return {
+					projectWs: madeProject.workspace,
+					projectBoard: madeBoard.thing,
+					thisDevice: deviceId,
+				};
+			}, context);
+
+			h.respond([
+				fauxAssistantMessage(
+					[
+						fauxToolCall("codemode", {
+							code: `
+								const projectBoard = ${JSON.stringify(projectBoard)};
+								const machine = ${JSON.stringify(thisDevice)};
+								const worktreeDir = ${JSON.stringify(worktreeDir)};
+
+								// 1. Spawn on project board with explicit folder location + shared: true
+								const { card: cFolder } = await tools.vikash__kanban__board__add_card({
+									board: projectBoard,
+									title: "Work in worktree",
+								});
+								const dFolder = await tools.vikash__kanban__board__delegate({
+									board: projectBoard,
+									cardId: cFolder.id,
+									target: {
+										kind: "spawn",
+										name: "Worktree Worker",
+										location: { kind: "folder", location: { machine, folder: worktreeDir } },
+										shared: true,
+									},
+								});
+								const statusFolder = await tools.vikash__kanban__board__assignee_status({
+									board: projectBoard,
+									cardId: cFolder.id,
+								});
+
+								// 2. Spawn on project board with scratch location
+								const { card: cScratch } = await tools.vikash__kanban__board__add_card({
+									board: projectBoard,
+									title: "Work in scratch",
+								});
+								const dScratch = await tools.vikash__kanban__board__delegate({
+									board: projectBoard,
+									cardId: cScratch.id,
+									target: {
+										kind: "spawn",
+										name: "Scratch Worker",
+										location: { kind: "scratch", machine },
+									},
+								});
+
+								// 3. Spawn on project board with location: null (scratch on This device)
+								const { card: cNull } = await tools.vikash__kanban__board__add_card({
+									board: projectBoard,
+									title: "Work in null scratch",
+								});
+								const dNull = await tools.vikash__kanban__board__delegate({
+									board: projectBoard,
+									cardId: cNull.id,
+									target: {
+										kind: "spawn",
+										name: "Null Location Worker",
+										location: null,
+									},
+								});
+
+								// 4. Spawn on a session-local board (which causes Roam's closeOutside to make the worker Private
+								//    due to the outside board role row): verify notify + canMessage still work cleanly!
+								const { board: localBoard } = await tools.vikash__kanban__board__make({ name: "Session Local Board" });
+								const { card: cLocal } = await tools.vikash__kanban__board__add_card({
+									board: localBoard,
+									title: "Local worktree task",
+								});
+								const dLocal = await tools.vikash__kanban__board__delegate({
+									board: localBoard,
+									cardId: cLocal.id,
+									target: {
+										kind: "spawn",
+										name: "Local Worktree Worker",
+										location: { kind: "folder", location: { machine, folder: worktreeDir } },
+										shared: true,
+									},
+								});
+								const statusLocal = await tools.vikash__kanban__board__assignee_status({
+									board: localBoard,
+									cardId: cLocal.id,
+								});
+								const nudgedLocal = await tools.vikash__kanban__board__notify({
+									board: localBoard,
+									cardId: cLocal.id,
+									message: "Follow-up after spawn on session-local board.",
+								});
+
+								return {
+									folderSession: dFolder.session,
+									folderStatus: statusFolder,
+									scratchSession: dScratch.session,
+									nullSession: dNull.session,
+									localSession: dLocal.session,
+									localStatus: statusLocal,
+									nudgedLocalSession: nudgedLocal.session,
+								};
+							`,
+						}),
+					],
+					{ stopReason: "toolUse" },
+				),
+				fauxAssistantMessage([fauxText("Spawned with custom locations.")]),
+			]);
+
+			const run = await h.ask("Test spawn location and shared behavior.", context);
+			assert.equal(run.status, "done");
+
+			const out = parseScriptJson(h.results()[0]!.text) as {
+				folderSession: string;
+				folderStatus: { kind: string; isPrivate?: boolean; canMessage?: boolean };
+				scratchSession: string;
+				nullSession: string;
+				localSession: string;
+				localStatus: { kind: string; isPrivate?: boolean; canMessage?: boolean };
+				nudgedLocalSession: string;
+			};
+
+			// Project-level board: spawned session stays genuinely shared (isPrivate === false) and messageable!
+			assert.equal(out.folderStatus.kind, "live");
+			assert.equal(
+				out.folderStatus.isPrivate,
+				false,
+				"project-board spawned session with shared:true must not be Private",
+			);
+			assert.equal(out.folderStatus.canMessage, true);
+
+			// Session-local board: Roam marks the worker Private due to outside thing role row,
+			// but our opened inbox keeps canMessage === true and notify working!
+			assert.equal(out.localStatus.kind, "live");
+			assert.equal(out.localStatus.isPrivate, true);
+			assert.equal(out.localStatus.canMessage, true);
+			assert.equal(out.nudgedLocalSession, out.localSession);
+
+			// Verify actual placed folders of all spawned sessions on the server
+			const readSessionLocation = async (sessionId: string) =>
+				t.host.root(async (root) => {
+					const ws = sessionId as import("@earendil-works/pi-roam/v1").WorkspaceId;
+					const place = await root.get(Workspace, { workspace: ws });
+					const info = await until(place.info, () => true, root);
+					place.release();
+
+					const agentList = await root.get(ThingsList, { workspace: ws, kind: AgentKind.name, from: "here" });
+					const watched = await agentList.list.watch(root);
+					const agentRow = watched.value.rows[0]!;
+					await watched.stop();
+					agentList.release();
+
+					const agent = await root.get(AgentKind.contract, {
+						workspace: ws,
+						thing: idOf(AgentKind, agentRow)!,
+					});
+					const loc = await until(agent.location, () => true, root);
+					agent.release();
+					return { parent: info.parent, isPrivate: info.present && info.private, location: loc };
+				}, context);
+
+			const folderInfo = await readSessionLocation(out.folderSession);
+			assert.equal(folderInfo.parent, projectWs);
+			assert.equal(folderInfo.isPrivate, false);
+			assert.equal(folderInfo.location?.machine, thisDevice);
+			assert.equal(folderInfo.location?.folder, worktreeDir);
+
+			const scratchInfo = await readSessionLocation(out.scratchSession);
+			assert.equal(scratchInfo.parent, projectWs);
+			assert.equal(scratchInfo.location?.machine, thisDevice);
+			assert.ok(
+				scratchInfo.location?.folder &&
+					scratchInfo.location.folder !== projectDir &&
+					scratchInfo.location.folder.includes(out.scratchSession),
+				`expected scratch folder containing session id, got: ${JSON.stringify(scratchInfo.location)}`,
+			);
+
+			const nullInfo = await readSessionLocation(out.nullSession);
+			assert.equal(nullInfo.parent, projectWs);
+			assert.equal(nullInfo.location?.machine, thisDevice);
+			assert.ok(
+				nullInfo.location?.folder &&
+					nullInfo.location.folder !== projectDir &&
+					nullInfo.location.folder.includes(out.nullSession),
+				`expected null-location scratch folder on This device, got: ${JSON.stringify(nullInfo.location)}`,
+			);
+		} finally {
+			await rm(projectDir, { recursive: true, force: true });
+			await rm(worktreeDir, { recursive: true, force: true });
 		}
 	});
 });
