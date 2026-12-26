@@ -592,6 +592,25 @@
 	word-break: break-word;
 }
 
+.pmUpdateTitleRow {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-x-small);
+}
+
+.pmUpdateEvents {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+}
+
+.pmEventBadge {
+	display: flex;
+	align-items: center;
+}
+
 @media (width < 48rem) {
 	.appShell {
 		flex-direction: column;

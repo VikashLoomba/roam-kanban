@@ -5,19 +5,23 @@ import {
 	Caller,
 	EpochMs,
 	int,
+	keyed,
 	method,
 	nul,
 	obj,
 	opt,
 	queries,
 	SessionId,
+	type Static,
 	str,
 	union,
+	WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import {
 	AddCardInput,
 	Assignee,
 	BoardId,
+	BoardPm,
 	BoardSummarySchema,
 	CardId,
 	ColumnId,
@@ -25,13 +29,32 @@ import {
 	KanbanColumn,
 	KanbanComment,
 	MoveCardInput,
+	PmBoardInfo,
+	PmUpdateEvent,
 	UpdateCardInput,
 } from "./contract.ts";
 import { kanbanPlugin } from "./plugin.ts";
 
-/** Local server store holding columns, cards, comments, and Kanban-opened session inboxes. */
+/** Keyed document value for a single board's PM (read reactively by `BoardKind.pm`). */
+export const PmDocValue = obj({
+	pm: union([BoardPm, nul()]),
+});
+
+/** Keyed document value for all boards a session is PM of (read reactively by `PmAssignments.boards`). */
+export const SessionPmDocValue = obj({
+	boards: arr(PmBoardInfo),
+});
+
+/** Lightweight reference to an active card assigned to a given session (used by the run-failed watcher). */
+export const AssignedCardRef = obj({
+	board: BoardId,
+	cardId: CardId,
+});
+export type AssignedCardRef = Static<typeof AssignedCardRef>;
+
+/** Local server store holding columns, cards, comments, board PM assignments, and Kanban-opened session inboxes. */
 export const KanbanStore = kanbanPlugin.local("store", {
-	version: 2,
+	version: 3,
 	params: {},
 	members: {
 		columns: queries(KanbanColumn, {
@@ -40,6 +63,8 @@ export const KanbanStore = kanbanPlugin.local("store", {
 		cards: queries(KanbanCard, {
 			ofBoard: obj({ board: BoardId }),
 		}),
+		pmOfBoard: keyed(PmDocValue),
+		pmBoardsOfSession: keyed(SessionPmDocValue),
 		initBoard: method(obj({ board: BoardId, columns: opt(arr(str())) }), BoardSummarySchema),
 		readBoard: method(
 			obj({ board: BoardId, includeArchived: opt(bool()) }),
@@ -60,11 +85,20 @@ export const KanbanStore = kanbanPlugin.local("store", {
 		),
 		updateCard: method(
 			obj({ board: BoardId, input: UpdateCardInput }),
-			obj({ card: KanbanCard, summary: BoardSummarySchema }),
+			obj({
+				card: KanbanCard,
+				summary: BoardSummarySchema,
+				previousBlocked: bool(),
+				previousBlockedReason: str(),
+			}),
 		),
 		moveCard: method(
 			obj({ board: BoardId, input: MoveCardInput }),
-			obj({ card: KanbanCard, summary: BoardSummarySchema }),
+			obj({
+				card: KanbanCard,
+				summary: BoardSummarySchema,
+				previousColumnId: ColumnId,
+			}),
 		),
 		setAssignee: method(
 			obj({
@@ -102,11 +136,45 @@ export const KanbanStore = kanbanPlugin.local("store", {
 		deleteColumn: method(obj({ board: BoardId, columnId: ColumnId, moveCardsTo: opt(ColumnId) }), BoardSummarySchema),
 		summaryOf: method(obj({ board: BoardId }), BoardSummarySchema),
 		dropBoard: method(obj({ board: BoardId }), nul()),
+		/** Reads the current PM of `board`, or `null` if unassigned. */
+		readPm: method(obj({ board: BoardId }), union([BoardPm, nul()])),
+		/** Sets or updates the PM of `board`. */
+		setPm: method(
+			obj({
+				board: BoardId,
+				boardName: str(),
+				boardWorkspace: WorkspaceId,
+				pm: BoardPm,
+			}),
+			BoardPm,
+		),
+		/** Removes the PM assignment from `board`. */
+		clearPm: method(obj({ board: BoardId }), nul()),
+		/** Returns active (non-archived) cards currently assigned to `session` across all boards that have an unpaused PM. */
+		activePmCardsByAssignee: method(obj({ session: SessionId }), arr(AssignedCardRef)),
 		/** Marks a session spawned by Kanban as having an explicitly opened inbox for A2A / Kanban messaging. */
 		markInboxOpen: method(obj({ session: SessionId }), nul()),
 		/** Returns whether Kanban explicitly opened `session`'s inbox. */
 		isInboxOpen: method(obj({ session: SessionId }), bool()),
-		/** Cleans up Kanban's per-session metadata when a session is permanently removed. */
+		/** Cleans up Kanban's per-session metadata (inbox record & PM assignments) when a session is permanently removed. */
 		forgetSession: method(obj({ session: SessionId }), nul()),
+	},
+});
+
+/** Local server service that coalesces and delivers board-activity / failure notifications to board PM sessions. */
+export const PmNotifier = kanbanPlugin.local("pm-notifier", {
+	version: 1,
+	params: {},
+	members: {
+		enqueue: method(
+			obj({
+				board: BoardId,
+				workspace: opt(WorkspaceId),
+				cardId: CardId,
+				actorSession: SessionId,
+				event: PmUpdateEvent,
+			}),
+			nul(),
+		),
 	},
 });

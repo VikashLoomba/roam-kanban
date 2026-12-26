@@ -2,7 +2,14 @@
 
 import { ButtonLink, Chip } from "@earendil-works/elanor-react";
 import { agentTool, type FacetSelf } from "@earendil-works/pi-roam/v1";
-import { OpenInNewIcon, useLinks, useMessages, ViewColumn2Icon } from "@earendil-works/pi-roam/v1/web";
+import {
+	OpenInNewIcon,
+	SmartToyIcon,
+	useLinks,
+	useMessages,
+	ViewColumn2Icon,
+	WarningIcon,
+} from "@earendil-works/pi-roam/v1/web";
 import {
 	type CardCall,
 	type EntryRendererProps,
@@ -11,7 +18,7 @@ import {
 	type ToolCard,
 	toolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { BoardKind, type DelegationEntryData } from "./contract.ts";
+import { BoardKind, type DelegationEntryData, type PmUpdateEntryData } from "./contract.ts";
 import styles from "./kanban.module.css";
 import { messages } from "./messages.ts";
 
@@ -47,6 +54,86 @@ export function DelegationEntryBody({ entry }: EntryRendererProps<DelegationEntr
 	);
 }
 
+/** Renders a coalesced PM notification card in the board PM's transcript. */
+export function PmUpdateEntryBody({ entry }: EntryRendererProps<PmUpdateEntryData>) {
+	const { t } = useMessages(messages);
+	const links = useLinks();
+	const { board, boardWorkspace, boardName, cardId, cardTitle, columnName, actorSession, actorName, events } =
+		entry.data;
+	const href = links.href({ kind: "thing", workspace: boardWorkspace, thing: board });
+
+	return (
+		<div className={styles.delegationEntry} data-kanban-pm-update={cardId}>
+			<div className={styles.delegationHead}>
+				<Chip.Root variant="soft" density="compact">
+					<Chip.Icon>
+						<ViewColumn2Icon />
+					</Chip.Icon>
+					<Chip.Label>{boardName}</Chip.Label>
+					{columnName ? (
+						<>
+							<Chip.Separator />
+							<Chip.Label>{columnName}</Chip.Label>
+						</>
+					) : null}
+				</Chip.Root>
+				<ButtonLink density="compact" hierarchy="tertiary" href={href} iconEnd={<OpenInNewIcon />}>
+					{t("delegatedOpenBoard")}
+				</ButtonLink>
+			</div>
+			<div className={styles.pmUpdateTitleRow}>
+				<strong>{cardTitle}</strong>
+				<span className={styles.mutedSmall}>
+					<SmartToyIcon /> {actorName || actorSession}
+				</span>
+			</div>
+			<div className={styles.pmUpdateEvents}>
+				{events.map((ev, idx) => {
+					const key = `${ev.kind}:${idx}`;
+					if (ev.kind === "moved") {
+						return (
+							<div key={key} className={styles.pmEventBadge}>
+								<Chip.Root variant="soft" density="compact">
+									<Chip.Label>{t("pmMovedLine", ev.fromColumn, ev.toColumn)}</Chip.Label>
+								</Chip.Root>
+							</div>
+						);
+					}
+					if (ev.kind === "blocked") {
+						return (
+							<div key={key} className={styles.pmEventBadge}>
+								<Chip.Root variant="soft" semantic="warning" density="compact">
+									<Chip.Icon>
+										<WarningIcon />
+									</Chip.Icon>
+									<Chip.Label>{t("pmBlockedLine", ev.reason)}</Chip.Label>
+								</Chip.Root>
+							</div>
+						);
+					}
+					if (ev.kind === "failed") {
+						return (
+							<div key={key} className={styles.pmEventBadge}>
+								<Chip.Root variant="soft" semantic="negative" density="compact">
+									<Chip.Icon>
+										<WarningIcon />
+									</Chip.Icon>
+									<Chip.Label>{t("pmFailedLine", ev.reason)}</Chip.Label>
+								</Chip.Root>
+							</div>
+						);
+					}
+					return (
+						<div key={key} className={styles.delegationMessage}>
+							{ev.body}
+						</div>
+					);
+				})}
+			</div>
+		</div>
+	);
+}
+
 const TOOL_WORDS = {
 	make: ["cardMade", "cardMaking"],
 	read: ["cardRead", "cardReading"],
@@ -60,7 +147,9 @@ const TOOL_WORDS = {
 	delegate: ["cardDelegated", "cardDelegating"],
 	unassign: ["cardUpdated", "cardUpdating"],
 	notify: ["cardNotified", "cardNotifying"],
+	"stop-assignee": ["cardStoppedAssignee", "cardStoppingAssignee"],
 	"assignee-status": ["cardCheckedStatus", "cardCheckingStatus"],
+	"set-pm": ["cardSetPm", "cardSettingPm"],
 	"add-column": ["cardManagedColumns", "cardManagingColumns"],
 	"update-column": ["cardManagedColumns", "cardManagingColumns"],
 	"reorder-columns": ["cardManagedColumns", "cardManagingColumns"],

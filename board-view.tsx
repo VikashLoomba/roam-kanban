@@ -25,9 +25,10 @@ import { ColumnsSheet } from "./columns-sheet.tsx";
 import type { BoardKind, CardId, ColumnId, KanbanCard, Priority } from "./contract.ts";
 import styles from "./kanban.module.css";
 import { messages } from "./messages.ts";
+import { PmSheet } from "./pm-sheet.tsx";
 
 /** State members read by `BoardScreen` from the thing's hold. */
-export const BOARD_READ = ["columns", "cards"] as const;
+export const BOARD_READ = ["columns", "cards", "pm"] as const;
 
 type BoardWrite = Access<typeof BoardKind.contract, "write">;
 
@@ -48,6 +49,7 @@ export function BoardScreen({
 
 	const columns = held.data.columns.rows;
 	const allCards = held.data.cards.rows;
+	const pm = held.data.pm ?? null;
 
 	// Local UI state for search, filters, sheets, and drag-and-drop
 	const [search, setSearch] = useState("");
@@ -56,20 +58,23 @@ export function BoardScreen({
 	const [showArchived, setShowArchived] = useState(false);
 	const [creatingIn, setCreatingIn] = useState<ColumnId | null>(null);
 	const [editingColumns, setEditingColumns] = useState(false);
+	const [editingPm, setEditingPm] = useState(false);
 	const [draggingCardId, setDraggingCardId] = useState<CardId | null>(null);
 	const [dragOverColumnId, setDragOverColumnId] = useState<ColumnId | null>(null);
 
 	const moveAction = useAction(write ?? held);
 
-	// Resolve live names for every assigned session on the board in one batched hold
+	// Resolve live names for every assigned session and the board's PM in one batched hold
 	const assignedSessionIds = useMemo(() => {
 		const ids = new Set<import("@earendil-works/pi-roam/v1").WorkspaceId>();
+		if (pm !== null) ids.add(pm.session);
 		for (const card of allCards) {
 			if (card.assignee !== null) ids.add(card.assignee.session);
 		}
 		return [...ids];
-	}, [allCards]);
+	}, [allCards, pm]);
 	const targetNames = useTargetNames(useMemo(() => ({ workspaces: assignedSessionIds }), [assignedSessionIds]));
+	const pmLiveName = pm !== null ? (targetNames.workspaces.get(pm.session)?.name ?? pm.label) : undefined;
 
 	const sortedColumns = useMemo(() => [...columns].sort((a, b) => a.position - b.position), [columns]);
 
@@ -208,6 +213,29 @@ export function BoardScreen({
 				</div>
 
 				<div className={styles.toolbarGroup}>
+					{pm !== null ? (
+						<Button
+							type="button"
+							hierarchy="secondary"
+							density="compact"
+							iconStart={<SmartToyIcon />}
+							onClick={() => setEditingPm(true)}
+							data-kanban-pm-button={pm.session}
+						>
+							{pm.paused ? t("pmBadgePaused", pmLiveName || pm.session) : t("pmBadge", pmLiveName || pm.session)}
+						</Button>
+					) : manage ? (
+						<Button
+							type="button"
+							hierarchy="tertiary"
+							density="compact"
+							iconStart={<SmartToyIcon />}
+							onClick={() => setEditingPm(true)}
+							data-kanban-assign-pm=""
+						>
+							{t("pmAssign")}
+						</Button>
+					) : null}
 					{write && sortedColumns.length > 0 ? (
 						<Button
 							type="button"
@@ -375,6 +403,18 @@ export function BoardScreen({
 					cards={allCards}
 					manage={manage}
 					onClose={() => setEditingColumns(false)}
+				/>
+			) : null}
+
+			{/* Project Manager Sheet */}
+			{editingPm ? (
+				<PmSheet
+					workspace={workspace}
+					pm={pm}
+					pmLiveName={pmLiveName}
+					read={read}
+					manage={manage}
+					onClose={() => setEditingPm(false)}
 				/>
 			) : null}
 		</div>

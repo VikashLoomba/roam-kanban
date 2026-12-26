@@ -10,8 +10,10 @@ import { fileURLToPath } from "node:url";
 import {
 	callerKeyOf,
 	BACKGROUND_CONTEXT as context,
+	epochNow,
 	type FolderPath,
 	idOf,
+	type SessionId,
 	sessionOf,
 	ThingsList,
 	until,
@@ -20,8 +22,8 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
-import { makeThing, makeWorkspace, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
-import { AgentKind, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { makeThing, makeWorkspace, OneThing, setRowFacts, Things } from "@earendil-works/pi-roam/v1/server";
+import { AgentKind, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	ids,
 	owner as machineOwner,
@@ -773,6 +775,389 @@ describe("Kanban agent tools & session delegation", () => {
 		} finally {
 			await rm(projectDir, { recursive: true, force: true });
 			await rm(worktreeDir, { recursive: true, force: true });
+		}
+	});
+
+	it("manages board PM, injects <kanban_pm>, coalesces agent move/comment/blocked notifications, and supports stop_assignee", async () => {
+		const owner = await machineOwner(t, context);
+		const pi = await t.host.root(async (root) => (await root.get(Things, {})).pi({}, root), context);
+		const provider = await testModelProvider(
+			t,
+			{ workspace: pi, by: owner, script: ["PM reviewed coalesced update!", "PM should not see extra turns!"] },
+			context,
+		);
+		const model = { provider, model: ids.model("faux-1"), thinking: "off" } as const;
+		const projectDir = ids.folder(await mkdtemp(join(tmpdir(), "kanban-pm-proj-"))) as FolderPath;
+
+		try {
+			const { projectWs, projectBoard } = await t.host.root(async (root) => {
+				const things = await root.get(Things, {});
+				const by = { kind: "person", person: owner.person } as const;
+				const madeProject = await makeWorkspace(
+					things,
+					Project,
+					{ workspace: pi, name: "acme-app", input: { folder: projectDir, model }, by },
+					root,
+				);
+				const rootPlace = await root.get(Workspace, { workspace: pi });
+				await withTicks(rootPlace, "move")!.moveWorkspace(
+					{ workspace: h.session, to: madeProject.workspace },
+					root,
+				);
+				rootPlace.release();
+
+				const madeBoard = await makeThing(
+					things,
+					BoardKind,
+					{ workspace: madeProject.workspace, name: "App Roadmap", input: {}, by },
+					root,
+				);
+				return { projectWs: madeProject.workspace, projectBoard: madeBoard.thing };
+			}, context);
+
+			// 1. Before h.session is PM, `<kanban_pm>` is NOT injected.
+			h.respond([fauxAssistantMessage([fauxText("Not PM yet.")])]);
+			const r0 = await h.ask("Check prompt before PM.", context);
+			assert.equal(r0.status, "done");
+			assert.equal(h.sections().get("kanban_pm"), undefined);
+
+			// 2. Owner assigns h.session as PM -> `<kanban_pm>` IS injected and names "App Roadmap".
+			const ownerClient = await t.client(owner, context);
+			await ownerClient.root(async (ctx) => {
+				const b = await ctx.get(BoardKind.contract, { workspace: projectWs, thing: projectBoard });
+				try {
+					const res = await withTicks(b, "manage")!.setPm(
+						{ target: { kind: "existing", session: h.session } },
+						ctx,
+					);
+					assert.equal(res.spawned, false);
+					assert.equal(res.pm?.session, h.session);
+				} finally {
+					b.release();
+				}
+			}, context);
+
+			// Wait briefly for the remote PmAssignments doc update to reach h's worker.
+			await new Promise((r) => setTimeout(r, 150));
+			h.respond([fauxAssistantMessage([fauxText("Now I am PM!")])]);
+			const r1 = await h.ask("Check prompt while PM.", context);
+			assert.equal(r1.status, "done");
+			const pmSection = h.sections().get("kanban_pm");
+			assert.ok(pmSection?.includes("App Roadmap"), `expected <kanban_pm> with board name, got: ${pmSection}`);
+
+			// 3. Owner spawns a dedicated PM session on the board -> stays shared (`isPrivate: false`) under projectWs.
+			const spawnedPm = await ownerClient.root(async (ctx) => {
+				const b = await ctx.get(BoardKind.contract, { workspace: projectWs, thing: projectBoard });
+				try {
+					const res = await withTicks(b, "manage")!.setPm({ target: { kind: "spawn", name: "App PM" } }, ctx);
+					assert.equal(res.spawned, true);
+					assert.ok(res.pm !== null);
+					return res.pm.session;
+				} finally {
+					b.release();
+				}
+			}, context);
+
+			const pmWsInfo = await t.host.root(async (root) => {
+				const place = await root.get(Workspace, { workspace: spawnedPm });
+				const info = await until(place.info, () => true, root);
+				place.release();
+				return { parent: info.parent, isPrivate: info.present && info.private };
+			}, context);
+			assert.equal(pmWsInfo.parent, projectWs);
+			assert.equal(pmWsInfo.isPrivate, false, "spawned project PM session should stay shared");
+
+			// 4. Human owner adds, moves, and comments on a card -> should NOT trigger PM notifications.
+			const ownerCard = await ownerClient.root(async (ctx) => {
+				const b = await ctx.get(BoardKind.contract, { workspace: projectWs, thing: projectBoard });
+				try {
+					const w = withTicks(b, "write")!;
+					const { columns } = await w.readBoard({}, ctx);
+					const card = await w.addCard({ title: "Build transport" }, ctx);
+					await w.moveCard({ cardId: card.id, columnId: columns[1]!.id }, ctx);
+					await w.addComment({ cardId: card.id, body: "Owner organizing board" }, ctx);
+					return { cardId: card.id, reviewColId: columns[3]!.id };
+				} finally {
+					b.release();
+				}
+			}, context);
+
+			await new Promise((r) => setTimeout(r, 1_300));
+			const pmAfterOwner = await t.host.root(async (root) => {
+				const ctrl = await root.get(SessionControl, { session: spawnedPm });
+				try {
+					return await ctrl.answer({ entries: 5 }, root);
+				} finally {
+					ctrl.release();
+				}
+			}, context);
+			assert.equal(pmAfterOwner.answers.length, 0, "owner manual moves/comments must NOT notify PM");
+
+			// 5. Worker agent (`h.session`) reads pm, moves card + flags blocked + comments in ONE script ->
+			//    PM receives ONE coalesced notification! Also verify `stop_assignee` works and `set_pm` is forbidden for Participant.
+			h.respond([
+				fauxAssistantMessage(
+					[
+						fauxToolCall("codemode", {
+							code: `
+								const board = ${JSON.stringify(projectBoard)};
+								const cardId = ${JSON.stringify(ownerCard.cardId)};
+								const reviewColId = ${JSON.stringify(ownerCard.reviewColId)};
+								const selfSession = ${JSON.stringify(h.session)};
+
+								const snap = await tools.vikash__kanban__board__read({ board });
+								await tools.vikash__kanban__board__delegate({
+									board,
+									cardId,
+									target: { kind: "existing", session: selfSession },
+								});
+								await tools.vikash__kanban__board__move_card({ board, cardId, columnId: reviewColId });
+								await tools.vikash__kanban__board__update_card({
+									board,
+									cardId,
+									blocked: true,
+									blockedReason: "Waiting on signing cert",
+								});
+								await tools.vikash__kanban__board__comment({
+									board,
+									cardId,
+									body: "Transport ready; blocked on signing cert.",
+								});
+
+								// Participant agent cannot hijack board PM
+								let pmHijackErr = null;
+								try {
+									await tools.vikash__kanban__board__set_pm({
+										board,
+										target: { kind: "clear" },
+									});
+								} catch (err) {
+									pmHijackErr = String(err?.message ?? err);
+								}
+
+								return { pmSession: snap.pm?.session ?? null, pmHijackErr };
+							`,
+						}),
+					],
+					{ stopReason: "toolUse" },
+				),
+				fauxAssistantMessage([fauxText("Updated card and reported blocker.")]),
+			]);
+			const r2 = await h.ask("Work on the card.", context);
+			assert.equal(r2.status, "done");
+			// After PM changed away from h.session, `<kanban_pm>` is gone from h's prompt.
+			assert.equal(h.sections().get("kanban_pm"), undefined);
+			const workerOut = parseScriptJson(h.results()[0]!.text) as {
+				pmSession: string | null;
+				pmHijackErr: string | null;
+			};
+			assert.equal(workerOut.pmSession, spawnedPm);
+			assert.ok(workerOut.pmHijackErr !== null, "Participant worker must not be allowed to call set_pm");
+
+			// Wait for the 1s coalesce window + PM turn to finish
+			let pmAnswers: Awaited<
+				ReturnType<import("@earendil-works/pi-roam/v1").Reference<typeof SessionControl>["answer"]>
+			> = {
+				state: "idle",
+				answers: [],
+			};
+			for (let i = 0; i < 40; i++) {
+				pmAnswers = await t.host.root(async (root) => {
+					const ctrl = await root.get(SessionControl, { session: spawnedPm });
+					try {
+						return await ctrl.answer({ entries: 10 }, root);
+					} finally {
+						ctrl.release();
+					}
+				}, context);
+				if (pmAnswers.answers.length >= 1 && pmAnswers.state === "idle") break;
+				await new Promise((r) => setTimeout(r, 150));
+			}
+			// Wait a touch more to confirm no second/third uncoalesced turn fires
+			await new Promise((r) => setTimeout(r, 500));
+			const pmAnswersFinal = await t.host.root(async (root) => {
+				const ctrl = await root.get(SessionControl, { session: spawnedPm });
+				try {
+					return await ctrl.answer({ entries: 10 }, root);
+				} finally {
+					ctrl.release();
+				}
+			}, context);
+			assert.equal(
+				pmAnswersFinal.answers.length,
+				1,
+				`expected exactly 1 coalesced PM notification turn, got ${pmAnswersFinal.answers.length}`,
+			);
+			assert.equal(pmAnswersFinal.answers[0]!.text, "PM reviewed coalesced update!");
+
+			// 6. Pause PM notifications -> further worker comments do NOT wake PM.
+			await ownerClient.root(async (ctx) => {
+				const b = await ctx.get(BoardKind.contract, { workspace: projectWs, thing: projectBoard });
+				try {
+					const res = await withTicks(b, "manage")!.setPm({ paused: true }, ctx);
+					assert.equal(res.pm?.paused, true);
+				} finally {
+					b.release();
+				}
+			}, context);
+
+			h.respond([
+				fauxAssistantMessage(
+					[
+						fauxToolCall("codemode", {
+							code: `
+								const board = ${JSON.stringify(projectBoard)};
+								const cardId = ${JSON.stringify(ownerCard.cardId)};
+								await tools.vikash__kanban__board__comment({ board, cardId, body: "Comment while PM paused" });
+								return { ok: true };
+							`,
+						}),
+					],
+					{ stopReason: "toolUse" },
+				),
+				fauxAssistantMessage([fauxText("Commented while paused.")]),
+			]);
+			await h.ask("Comment while paused.", context);
+			await new Promise((r) => setTimeout(r, 1_300));
+			const pmWhilePaused = await t.host.root(async (root) => {
+				const ctrl = await root.get(SessionControl, { session: spawnedPm });
+				try {
+					return await ctrl.answer({ entries: 10 }, root);
+				} finally {
+					ctrl.release();
+				}
+			}, context);
+			assert.equal(pmWhilePaused.answers.length, 1, "paused PM must not receive notifications");
+
+			// 7. Owner calls stopAssignee on assigned card cleanly.
+			const stopRes = await ownerClient.root(async (ctx) => {
+				const b = await ctx.get(BoardKind.contract, { workspace: projectWs, thing: projectBoard });
+				try {
+					return await withTicks(b, "write")!.stopAssignee({ cardId: ownerCard.cardId }, ctx);
+				} finally {
+					b.release();
+				}
+			}, context);
+			assert.equal(stopRes.session, h.session);
+			assert.equal(stopRes.stopped, false);
+		} finally {
+			await rm(projectDir, { recursive: true, force: true });
+		}
+	});
+
+	it("notifies the board PM when a delegated worker run transitions to failed", async () => {
+		const owner = await machineOwner(t, context);
+		const pi = await t.host.root(async (root) => (await root.get(Things, {})).pi({}, root), context);
+		const provider = await testModelProvider(
+			t,
+			{ workspace: pi, by: owner, script: ["PM saw worker failure!"] },
+			context,
+		);
+		const model = { provider, model: ids.model("faux-1"), thinking: "off" } as const;
+		const projectDir = ids.folder(await mkdtemp(join(tmpdir(), "kanban-fail-proj-"))) as FolderPath;
+
+		try {
+			const { projectWs, projectBoard, pmSession, workerSession } = await t.host.root(async (root) => {
+				const things = await root.get(Things, {});
+				const by = { kind: "person", person: owner.person } as const;
+				const madeProject = await makeWorkspace(
+					things,
+					Project,
+					{ workspace: pi, name: "fail-watch-proj", input: { folder: projectDir, model }, by },
+					root,
+				);
+				const madeWorker = await makeWorkspace(
+					things,
+					SessionWorkspace,
+					{ workspace: madeProject.workspace, name: "Flaky Worker", input: { shared: true }, by },
+					root,
+				);
+				const madeBoard = await makeThing(
+					things,
+					BoardKind,
+					{ workspace: madeProject.workspace, name: "Watch Board", input: {}, by },
+					root,
+				);
+				return {
+					projectWs: madeProject.workspace,
+					projectBoard: madeBoard.thing,
+					pmSession: undefined as SessionId | undefined,
+					workerSession: sessionOf(madeWorker.workspace),
+				};
+			}, context);
+			void pmSession;
+
+			// Owner spawns PM and assigns a card to workerSession (without messaging worker)
+			const ownerClient = await t.client(owner, context);
+			const spawnedPm = await ownerClient.root(async (ctx) => {
+				const b = await ctx.get(BoardKind.contract, { workspace: projectWs, thing: projectBoard });
+				try {
+					const m = withTicks(b, "manage")!;
+					const pmRes = await m.setPm({ target: { kind: "spawn", name: "Watch PM" } }, ctx);
+					const card = await m.addCard({ title: "Risky migration" }, ctx);
+					await m.delegateCard(
+						{
+							cardId: card.id,
+							target: { kind: "existing", session: workerSession },
+							notify: false,
+						},
+						ctx,
+					);
+					return pmRes.pm!.session;
+				} finally {
+					b.release();
+				}
+			}, context);
+
+			// Give the eager watcher a brief beat to have seeded workerSession as idle
+			await new Promise((r) => setTimeout(r, 200));
+
+			// Simulate workerSession's run transitioning to "failed"
+			await t.host.root(async (root) => {
+				const things = await root.get(Things, {});
+				await setRowFacts(
+					things,
+					SessionWorkspace,
+					{
+						row: workerSession,
+						touchedAt: epochNow(),
+						attention: "failed",
+						summary: {
+							run: "failed",
+							reason: "provider_timeout",
+							busy: 0,
+							answeredAt: 0,
+							main: "1",
+						},
+					},
+					root,
+				);
+			}, context);
+
+			// Wait for the watcher + 1s coalesce window + PM response
+			let pmAnswers: Awaited<
+				ReturnType<import("@earendil-works/pi-roam/v1").Reference<typeof SessionControl>["answer"]>
+			> = {
+				state: "idle",
+				answers: [],
+			};
+			for (let i = 0; i < 40; i++) {
+				pmAnswers = await t.host.root(async (root) => {
+					const ctrl = await root.get(SessionControl, { session: spawnedPm });
+					try {
+						return await ctrl.answer({ entries: 5 }, root);
+					} finally {
+						ctrl.release();
+					}
+				}, context);
+				if (pmAnswers.answers.length >= 1 && pmAnswers.state === "idle") break;
+				await new Promise((r) => setTimeout(r, 150));
+			}
+
+			assert.equal(pmAnswers.answers.length, 1, "PM should receive a notification when delegated worker fails");
+			assert.equal(pmAnswers.answers[0]!.text, "PM saw worker failure!");
+		} finally {
+			await rm(projectDir, { recursive: true, force: true });
 		}
 	});
 });

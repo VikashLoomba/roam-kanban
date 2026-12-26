@@ -53,7 +53,10 @@ describe("Kanban board store & access rules", () => {
 
 		await k.holding(viewerPerson, k.pi, board, async (ref, ctx) => {
 			assert.ok(ref.readBoard !== undefined);
+			assert.ok(ref.pm !== undefined);
 			assert.equal(ref.addCard, undefined);
+			assert.equal(ref.stopAssignee, undefined);
+			assert.equal(ref.setPm, undefined);
 			assert.equal(ref.addColumn, undefined);
 			const snapshot = await ref.readBoard!({}, ctx);
 			assert.equal(snapshot.columns.length, DEFAULT_COLUMNS.length);
@@ -62,6 +65,8 @@ describe("Kanban board store & access rules", () => {
 		await k.holding(participantPerson, k.pi, board, async (ref, ctx) => {
 			assert.ok(ref.addCard !== undefined);
 			assert.ok(ref.delegateCard !== undefined);
+			assert.ok(ref.stopAssignee !== undefined);
+			assert.equal(ref.setPm, undefined);
 			assert.equal(ref.addColumn, undefined);
 			const card = await ref.addCard!({ title: "Participant card" }, ctx);
 			assert.equal(card.title, "Participant card");
@@ -69,6 +74,7 @@ describe("Kanban board store & access rules", () => {
 
 		await k.holding(editorPerson, k.pi, board, async (ref, ctx) => {
 			assert.ok(ref.addColumn !== undefined);
+			assert.ok(ref.setPm !== undefined);
 			const col = await ref.addColumn!({ name: "QA", wipLimit: 3 }, ctx);
 			assert.equal(col.name, "QA");
 			assert.equal(col.wipLimit, 3);

@@ -19,6 +19,7 @@ import {
 	oneOf,
 	opt,
 	participant,
+	Server,
 	SessionId,
 	type Static,
 	str,
@@ -90,6 +91,18 @@ export const Assignee = obj({
 	lastNotifiedAt: union([EpochMs, nul()]),
 });
 export type Assignee = Static<typeof Assignee>;
+
+/** The Project Manager (PM) session assigned to a board, or `null` when none is set. */
+export const BoardPm = obj({
+	session: SessionId,
+	/** Cached display label at assignment time; live name is resolved from the workspace when reachable. */
+	label: str({ max: 200 }),
+	assignedAt: EpochMs,
+	assignedBy: Caller,
+	/** When true, automatic PM notifications for agent card updates/comments/failures are paused. */
+	paused: bool(),
+});
+export type BoardPm = Static<typeof BoardPm>;
 
 /** A card on a Kanban board. */
 export const KanbanCard = obj({
@@ -334,6 +347,88 @@ export const NOTIFY_ASSIGNEE_FIELDS = {
 export const NotifyAssigneeInput = obj(NOTIFY_ASSIGNEE_FIELDS);
 export type NotifyAssigneeInput = Static<typeof NotifyAssigneeInput>;
 
+/** Target for setting or clearing a board's Project Manager (PM) session. */
+export const SetPmTarget = union([
+	obj({
+		kind: lit("existing"),
+		session: described(SessionId, "Existing live Roam session id to assign as the board's PM."),
+	}),
+	obj({
+		kind: lit("spawn"),
+		workspace: opt(
+			described(
+				WorkspaceId,
+				"Container workspace where the PM session will be created (defaults to the board's place or its parent if the board lives in a session).",
+			),
+		),
+		name: opt(described(str({ min: 1, max: 200 }), 'Name for the new PM session (defaults to "<Board Name> PM").')),
+		model: opt(ModelChoiceOrNull),
+		location: opt(
+			described(
+				LocationChoiceInputOrNull,
+				'Where the PM session works: `{ kind: "folder", location: { machine, folder } }`, `{ kind: "scratch", machine }`, or `null` (scratch folder on This device). Omit to inherit workspace/session defaults.',
+			),
+		),
+		shared: opt(
+			described(
+				bool(),
+				"Whether the PM session is shared (default: true so owner and collaborators can view and message it).",
+			),
+		),
+	}),
+	obj({
+		kind: lit("clear"),
+	}),
+]);
+export type SetPmTarget = Static<typeof SetPmTarget>;
+
+/** Fields for updating a board's Project Manager (assign, spawn, clear, or pause/resume notifications). */
+export const SET_PM_FIELDS = {
+	target: opt(SetPmTarget),
+	paused: opt(described(bool(), "Pause (`true`) or resume (`false`) automatic PM notifications on this board.")),
+};
+
+/** Update a board's PM assignment and/or notification pause state. */
+export const SetPmInput = obj(SET_PM_FIELDS);
+export type SetPmInput = Static<typeof SetPmInput>;
+
+/** Result of updating a board's PM assignment. */
+export const SetPmResult = obj({
+	pm: union([BoardPm, nul()]),
+	spawned: bool(),
+});
+export type SetPmResult = Static<typeof SetPmResult>;
+
+/** Result of stopping the agent session assigned to a card. */
+export const StopAssigneeResult = obj({
+	session: SessionId,
+	stopped: bool(),
+});
+export type StopAssigneeResult = Static<typeof StopAssigneeResult>;
+
+/** One event included in a coalesced PM notification for a card. */
+export const PmUpdateEvent = union([
+	obj({
+		kind: lit("moved"),
+		fromColumn: str(),
+		toColumn: str(),
+	}),
+	obj({
+		kind: lit("commented"),
+		body: str(),
+	}),
+	obj({
+		kind: lit("blocked"),
+		blocked: bool(),
+		reason: str(),
+	}),
+	obj({
+		kind: lit("failed"),
+		reason: str(),
+	}),
+]);
+export type PmUpdateEvent = Static<typeof PmUpdateEvent>;
+
 /** Transcript entry payload when a Kanban delegation or message is delivered to a session. */
 export type DelegationEntryData = {
 	readonly board: BoardId;
@@ -347,6 +442,22 @@ export type DelegationEntryData = {
 
 /** Transcript entry drawn in a session when a Kanban card is delegated or nudged. */
 export const DelegationEntry = kanbanPlugin.entry<DelegationEntryData>("delegation");
+
+/** Transcript entry payload when Kanban notifies a board's PM about delegated agent activity or failure. */
+export type PmUpdateEntryData = {
+	board: BoardId;
+	boardWorkspace: WorkspaceId;
+	boardName: string;
+	cardId: CardId;
+	cardTitle: string;
+	columnName: string;
+	actorSession: SessionId;
+	actorName: string;
+	events: PmUpdateEvent[];
+};
+
+/** Transcript entry drawn in a PM session when a delegated agent moves/comments/blocks a card or fails. */
+export const PmUpdateEntry = kanbanPlugin.entry<PmUpdateEntryData>("pm-update");
 
 /** The Kanban board's default view id (`vikash.kanban.board`). */
 export const BoardView = kanbanPlugin.view("board");
@@ -443,15 +554,67 @@ export const BoardKindV1 = kanbanPlugin.thing("board", {
 	}),
 });
 
+/** Version 2 of `BoardKind` (added optional `location` on `delegateCard`'s `spawn` target). */
+export const BoardKindV2 = BoardKindV1.evolve((e) => e.args("delegateCard", DelegateCardInput));
+
 /**
- * A Kanban board thing (`vikash.kanban.board`, v2): place-scoped content holding customizable columns,
- * ordered cards, card comments, and agent-session delegation/communication methods (with optional `location` on spawn).
+ * A Kanban board thing (`vikash.kanban.board`, v3): place-scoped content holding customizable columns,
+ * ordered cards, card comments, optional Project Manager (PM) assignment, and agent-session delegation/steering methods.
  */
-export const BoardKind = BoardKindV1.evolve((e) => e.args("delegateCard", DelegateCardInput));
+export const BoardKind = BoardKindV2.evolve((e) =>
+	e
+		.addState("pm", union([BoardPm, nul()]))
+		.addMethod("setPm", SetPmInput, SetPmResult)
+		.addMethod("stopAssignee", obj({ cardId: CardId }), StopAssigneeResult)
+		.changeTick("read", {
+			gives: ["columns", "cards", "pm", "readBoard", "readCard", "listSessions", "assigneeStatus"],
+		})
+		.changeTick("write", {
+			gives: [
+				"read",
+				"addCard",
+				"updateCard",
+				"moveCard",
+				"deleteCard",
+				"addComment",
+				"delegateCard",
+				"unassignCard",
+				"notifyAssignee",
+				"stopAssignee",
+			],
+		})
+		.changeTick("manage", {
+			gives: ["write", "setPm", "addColumn", "updateColumn", "reorderColumns", "deleteColumn"],
+		}),
+);
 
 /** A Kanban board's typed thing id. */
 export type BoardId = IdOf<typeof BoardKind>;
 export const BoardId = str<BoardId>();
+
+/** Summary of one board managed by a PM session (used by `PmAssignments` for `<kanban_pm>` prompt injection). */
+export const PmBoardInfo = obj({
+	board: BoardId,
+	name: str(),
+	workspace: WorkspaceId,
+	paused: bool(),
+});
+export type PmBoardInfo = Static<typeof PmBoardInfo>;
+
+/**
+ * Live list of boards a session is currently assigned as Project Manager for.
+ * Served on the server and read by each session's worker (admitted only to that session's own agent or server).
+ */
+export const PmAssignments = kanbanPlugin.remote("pm-assignments", {
+	version: 1,
+	params: { session: SessionId },
+	hostAddress: () => Server(),
+	admission: obj({}),
+	state: {
+		boards: arr(PmBoardInfo),
+	},
+	methods: {},
+});
 
 /** Selection of all Kanban boards under a workspace (used by the Kanban App for owners). */
 export const AllBoardsSelection = kanbanPlugin.selection("all-boards", {

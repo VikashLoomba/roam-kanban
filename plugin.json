@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "vikash.kanban",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"title": "Kanban",
 	"description": "Kanban boards for agents and owners to track, coordinate, and delegate work across Roam sessions.",
 	"icon": "view_column_2",

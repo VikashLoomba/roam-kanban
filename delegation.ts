@@ -47,6 +47,7 @@ import {
 	type AssigneeStatus,
 	type BoardId,
 	BoardKind,
+	type BoardPm,
 	type BoardSummary,
 	type CardId,
 	type CommentId,
@@ -171,7 +172,11 @@ export async function readLiveSession(
 }
 
 /** Finds the workspace where `board` actually lives (not a child session it came down to). */
-async function boardHomeOf(board: BoardId, fallback: WorkspaceId, root: Ctx<PiRoamPrincipal>): Promise<WorkspaceId> {
+export async function boardHomeOf(
+	board: BoardId,
+	fallback: WorkspaceId,
+	root: Ctx<PiRoamPrincipal>,
+): Promise<WorkspaceId> {
 	let place: Reference<typeof ThingPlace>;
 	try {
 		place = await root.get(ThingPlace, { thing: board });
@@ -237,7 +242,7 @@ async function workspaceAncestors(start: WorkspaceId, root: Ctx<PiRoamPrincipal>
 }
 
 /** Reads a session's currently configured model, used as fallback when SessionDefaults has no model set. */
-async function sessionModelOf(session: SessionId, root: Ctx<PiRoamPrincipal>): Promise<ModelChoiceOrNull> {
+export async function sessionModelOf(session: SessionId, root: Ctx<PiRoamPrincipal>): Promise<ModelChoiceOrNull> {
 	let list: Reference<typeof ThingsList>;
 	try {
 		list = await root.get(ThingsList, { workspace: session, kind: AgentKind.name, from: "here" });
@@ -301,7 +306,7 @@ type MessageCheck = { readonly ok: true } | { readonly ok: false; readonly reaso
  *   when the target session is shared (`!isPrivate`); never messages itself.
  * - Server: allowed.
  */
-async function checkCallerMessageSession(
+export async function checkCallerMessageSession(
 	caller: Caller,
 	target: LiveSessionInfo,
 	store: Reference<typeof KanbanStore>,
@@ -584,7 +589,7 @@ export async function readAssigneeStatus(
  *   (e.g. their Project) OR in the board's home container workspace (e.g. the Project owning the board), OR in
  *   any workspace where they explicitly hold Make for `SessionWorkspace`. Requesting `shared: false` still requires Admin.
  */
-async function resolveAndAuthorizeSpawnContainer(args: {
+export async function resolveAndAuthorizeSpawnContainer(args: {
 	readonly caller: Caller;
 	readonly boardHome: WorkspaceId;
 	readonly requested: WorkspaceId | undefined;
@@ -718,7 +723,7 @@ async function resolveAndAuthorizeSpawnContainer(args: {
  * - For an agent, checks `work` on the machine in the agent's own session (since normal project session agents hold
  *   `work` on machines through their session rather than having a role row on the parent project workspace).
  */
-async function assertCanUseSpawnLocation(
+export async function assertCanUseSpawnLocation(
 	things: Reference<typeof Things>,
 	caller: Caller,
 	container: WorkspaceId,
@@ -741,7 +746,7 @@ async function assertCanUseSpawnLocation(
  * along the path, `targetSession` ALREADY inherits `Participant` (`write`) via `answerOf(targetSession, board)` and
  * NO role row is written — so `targetSession` stays cleanly shared (`private: false`).
  */
-async function ensureAssigneeBoardAccess(
+export async function ensureAssigneeBoardAccess(
 	things: Reference<typeof Things>,
 	board: BoardId,
 	boardHome: WorkspaceId,
@@ -786,8 +791,9 @@ function formatDelegationPrompt(args: {
 	readonly card: KanbanCard;
 	readonly columnName: string;
 	readonly instructions?: string;
+	readonly pm?: BoardPm | null;
 }): string {
-	const { board, boardName, card, columnName, instructions } = args;
+	const { board, boardName, card, columnName, instructions, pm } = args;
 	const lines: string[] = [
 		`You have been assigned Kanban card "${card.title}" on board "${boardName}".`,
 		"",
@@ -803,17 +809,25 @@ function formatDelegationPrompt(args: {
 	if (card.reporterSession !== null) {
 		lines.push(`- Reporter session: ${card.reporterSession}`);
 	}
+	if (pm !== undefined && pm !== null && pm.session !== card.assignee?.session) {
+		const pmName = pm.label || pm.session;
+		lines.push(`- Board PM: ${pmName} (${pm.session})`);
+	}
 	if (card.description.trim().length > 0) {
 		lines.push("", "Description:", card.description.trim());
 	}
 	if (instructions && instructions.trim().length > 0) {
 		lines.push("", "Instructions:", instructions.trim());
 	}
+	const pmHint =
+		pm !== undefined && pm !== null && pm.session !== card.assignee?.session
+			? " The board's PM is notified automatically whenever you move this card, comment on it, or mark it blocked."
+			: "";
 	lines.push(
 		"",
 		`Use the Kanban tools (\`${agentTool(BoardKind.name, "read")}\`, \`${agentTool(BoardKind.name, "move_card")}\`, ` +
 			`\`${agentTool(BoardKind.name, "comment")}\`, \`${agentTool(BoardKind.name, "update_card")}\`) ` +
-			"to update your progress on this card as you work.",
+			`to update your progress on this card as you work.${pmHint}`,
 	);
 	const text = lines.join("\n");
 	return text.length > SAID_MAX ? text.slice(0, SAID_MAX) : text;
@@ -837,7 +851,7 @@ function formatNudgePrompt(args: {
 }
 
 /** Reads the board's current name as the server. */
-async function boardNameOf(board: BoardId, root: Ctx<PiRoamPrincipal>): Promise<string> {
+export async function boardNameOf(board: BoardId, root: Ctx<PiRoamPrincipal>): Promise<string> {
 	const things = await root.get(Things, {});
 	return (await things.nameOf({ thing: board }, root)) ?? "Kanban board";
 }
@@ -1028,13 +1042,17 @@ export async function delegateCardAction(args: {
 		note = "Assigned to your own session (skipped self-notification).";
 	} else if (wantNotify) {
 		const columnName = columns.find((c) => c.id === assignedCard.columnId)?.name ?? "";
-		const boardName = await host.root((root) => boardNameOf(board, root), ctx);
+		const [boardName, boardPm] = await Promise.all([
+			host.root((root) => boardNameOf(board, root), ctx),
+			store.readPm({ board }, ctx),
+		]);
 		const text = formatDelegationPrompt({
 			board,
 			boardName,
 			card: assignedCard,
 			columnName,
 			instructions: input.instructions,
+			pm: boardPm,
 		});
 		const requestId = `kanban:delegate:${board}:${assignedCard.id}:${input.requestId ?? uuidv7()}`;
 		try {

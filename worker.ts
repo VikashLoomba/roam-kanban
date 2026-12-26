@@ -1,10 +1,11 @@
 // The Kanban plugin on a session's worker: agent tools for creating, reading, updating, moving, commenting on,
-// and delegating Kanban cards across Roam sessions, plus @-mention expansion for Kanban boards.
+// and delegating Kanban cards across Roam sessions, `<kanban_pm>` prompt context for PM sessions, and @-mention expansion.
 import {
 	agentTool,
 	arr,
 	bool,
 	type Ctx,
+	contribute,
 	defineFacet,
 	described,
 	int,
@@ -17,18 +18,23 @@ import {
 	SessionId,
 	str,
 	union,
+	until,
 	Workspace,
 	WorkspaceId,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
-import { chord, type ToolOutcome } from "@earendil-works/pi-roam/v1/worker";
+import { conversationKey } from "@earendil-works/pi-roam/v1/harness";
+import { chord, defineExtension, section, type ToolOutcome, WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
 import {
 	answered,
 	defineTool,
 	getThingWith,
+	HarnessPlugins,
 	MAKER_NOTE,
 	makeAsAgents,
 	type SessionObjects,
+	SessionSettings,
+	shownText,
 	thingTools,
 	WORKSPACE_FROM,
 } from "@earendil-works/pi-roam/v1/worker/harness";
@@ -38,6 +44,7 @@ import {
 	AssigneeStatus,
 	BoardId,
 	BoardKind,
+	BoardPm,
 	CARDS_MAX,
 	CardId,
 	COLUMN_NAME_MAX,
@@ -52,10 +59,16 @@ import {
 	KanbanComment,
 	MOVE_CARD_FIELDS,
 	NOTIFY_ASSIGNEE_FIELDS,
+	PmAssignments,
+	type PmBoardInfo,
 	Priority,
+	SET_PM_FIELDS,
 	SessionOption,
+	SetPmResult,
+	StopAssigneeResult,
 	UPDATE_CARD_FIELDS,
 } from "./contract.ts";
+import { kanbanPlugin } from "./plugin.ts";
 
 const OPEN = agentTool(Workspace.name, "open");
 const BOARD_FROM = `\`board\` from ${agentTool(Workspace.name, "things")} or a make's answer`;
@@ -63,45 +76,92 @@ const BOARD_FROM = `\`board\` from ${agentTool(Workspace.name, "things")} or a m
 const INSTRUCTIONS = [
 	"A Kanban board tracks tasks across columns (default: Backlog, Todo, In Progress, Review, Done) for agents and owners.",
 	`Create a board with \`make\`, then show it to the person with ${OPEN}({ thing: board }).`,
-	"Use `read` to inspect columns and cards (filterable by column, assigned session, priority, label, or blocked status), and `read_card` to see full details + comment history.",
+	"Use `read` to inspect columns, cards, and the board's PM (filterable by column, assigned session, priority, label, or blocked status), and `read_card` to see full details + comment history.",
 	"Use `add_card`, `update_card`, `move_card`, `comment`, and `delete_card` to keep work status accurate as tasks progress.",
 	"Orchestration & delegation:",
 	"- `sessions` lists live Roam sessions you can delegate to, with their current run state (`idle` / `busy` / `failed` / `stopped`) and whether you can message them.",
 	'- `delegate` assigns a card to either an existing session (`{ kind: "existing", session }`) or spawns a plain new Roam session (`{ kind: "spawn", name?, workspace?, model?, location?, shared? }`). When spawning, omit `workspace` and `shared` to create a normal shared session right in your current project (inheriting the project\'s folder and defaults—no extra project role needed), or pass `location` (`{ kind: "folder", location: { machine, folder } }`, `{ kind: "scratch", machine }`, or `null`) to override the spawned session\'s working directory. Optionally moves the card to a column and sends the card context + instructions directly to that agent.',
 	"- `assignee_status` checks the live run state and recent answers (`entries`) of whichever agent session is assigned to a card.",
-	"- `notify` sends a follow-up message directly to the agent session assigned to a card (and logs it as a card comment by default).",
+	"- `notify` sends a follow-up (or `steer: true` mid-run) message directly to the agent session assigned to a card (and logs it as a card comment by default).",
+	"- `stop_assignee` stops an active run on the agent session assigned to a card.",
 	"- `unassign` clears a card's assignee without stopping or archiving the session.",
+	"- `set_pm` (Manage columns / Editor) assigns an existing session, spawns a new PM session, clears the PM, or pauses/resumes automatic PM notifications on a board.",
 	"When you are assigned a card, move it as you work, post updates with `comment`, flag blockers via `update_card({ blocked: true, blockedReason })`, and move it to Review or Done when finished.",
 ].join("\n");
 
 const ENCODER = new TextEncoder();
 
-export default defineFacet((_host, self) => {
-	thingTools(self, BoardKind, {
-		description:
-			"Kanban boards: track tasks across columns, coordinate work, and delegate/communicate with other Roam agent sessions.",
-		instructions: INSTRUCTIONS,
-		tools: ({ here }) => [
-			makeBoard(here),
-			readBoard(),
-			readCard(),
-			addCard(),
-			updateCard(),
-			moveCard(),
-			deleteCard(),
-			commentCard(),
-			listSessions(),
-			delegateCard(),
-			unassignCard(),
-			notifyAssignee(),
-			assigneeStatus(),
-			addColumn(),
-			updateColumn(),
-			reorderColumns(),
-			deleteColumn(),
-		],
+function formatPmSection(boards: readonly PmBoardInfo[]): string {
+	const lines = [
+		"You are the Project Manager (PM) for the following Kanban board(s):",
+		...boards.map(
+			(b) =>
+				`- "${b.name}" (board: ${b.board}, workspace: ${b.workspace})${b.paused ? " [notifications paused]" : ""}`,
+		),
+		"",
+		"As PM, you are the owner's primary point of contact for this work: turn their intent into cards, delegate and steer workers (`delegate`, `notify` with `steer: true`, `stop_assignee`, `assignee_status`), and keep board status accurate.",
+		"When you receive a Kanban PM update (a delegated agent moved a card, commented, flagged a blocker, or its run failed), check the card or agent, update the board or steer the worker if needed, and escalate to the owner when their decision is needed. Never send empty acknowledgements or thanks back to workers.",
+	];
+	return lines.join("\n");
+}
+
+function pmPromptSection(
+	settings: { readonly value: SessionSettings | undefined | null },
+	pmRef: Reference<typeof PmAssignments>,
+) {
+	return section("kanban_pm", ({ conversationId, shown }) => {
+		const now = settings.value;
+		const isMain = now?.known === true && now.main === conversationKey(conversationId);
+		if (!isMain) return undefined;
+		const boards = pmRef.boards.value;
+		// Before the remote state first hydrates on a cold worker, preserve what was shown last so we never churn the prompt.
+		if (boards === undefined) return shownText(shown, "kanban_pm");
+		if (boards.length === 0) return undefined;
+		return formatPmSection(boards);
 	});
-	thingMention(self, BoardKind, { expand: expandBoardMention });
+}
+
+export default defineFacet((host) => {
+	contribute(host, kanbanPlugin.id("agent"), (part) => {
+		const session = part.registry(WorkerRuntime).value.session;
+		const settings = part.registry(SessionSettings);
+		const pmRef = part.get(PmAssignments, { session });
+
+		part.contribute(HarnessPlugins, [
+			defineExtension({
+				name: kanbanPlugin.id("pm"),
+				sections: [pmPromptSection(settings, pmRef)],
+			}),
+		]);
+
+		thingTools(part, BoardKind, {
+			description:
+				"Kanban boards: track tasks across columns, coordinate work, and delegate/communicate with other Roam agent sessions.",
+			instructions: INSTRUCTIONS,
+			tools: ({ here }) => [
+				makeBoard(here),
+				readBoard(),
+				readCard(),
+				addCard(),
+				updateCard(),
+				moveCard(),
+				deleteCard(),
+				commentCard(),
+				listSessions(),
+				delegateCard(),
+				unassignCard(),
+				notifyAssignee(),
+				stopAssignee(),
+				assigneeStatus(),
+				setPm(),
+				addColumn(),
+				updateColumn(),
+				reorderColumns(),
+				deleteColumn(),
+			],
+		});
+		thingMention(part, BoardKind, { expand: expandBoardMention });
+	});
 });
 
 /** Expands an `@`-mentioned Kanban board into a compact text summary within the mention budget. */
@@ -112,7 +172,10 @@ async function expandBoardMention(
 ) {
 	const read = withTicks(board, "read");
 	if (read === undefined) return { kind: "unavailable" } as const;
-	const { columns, cards } = await read.readBoard({ includeArchived: false }, ctx);
+	const [{ columns, cards }, pm] = await Promise.all([
+		read.readBoard({ includeArchived: false }, ctx),
+		until(read.pm, (v) => v !== undefined, ctx),
+	]);
 	const byCol = new Map<string, KanbanCard[]>();
 	for (const col of columns) byCol.set(col.id, []);
 	for (const card of cards) {
@@ -120,7 +183,8 @@ async function expandBoardMention(
 		if (bucket) bucket.push(card);
 	}
 
-	const lines: string[] = [`Board snapshot (${columns.length} columns, ${cards.length} active cards):`];
+	const pmNote = pm !== null ? `, PM: ${pm.label || pm.session} (${pm.session})${pm.paused ? " [paused]" : ""}` : "";
+	const lines: string[] = [`Board snapshot (${columns.length} columns, ${cards.length} active cards${pmNote}):`];
 	for (const col of columns) {
 		const list = (byCol.get(col.id) ?? []).sort((a, b) => a.position - b.position);
 		const wip = col.wipLimit !== null ? ` [WIP ${list.length}/${col.wipLimit}]` : ` (${list.length})`;
@@ -207,6 +271,7 @@ function readBoard() {
 		structuredOutputSchema: obj({
 			columns: arr(KanbanColumn),
 			cards: arr(KanbanCard),
+			pm: union([BoardPm, nul()]),
 		}),
 		replay: "safe",
 		execute: async (
@@ -214,14 +279,14 @@ function readBoard() {
 			_api,
 			context,
 		) => {
-			const data = await chord(
-				async (ctx) =>
-					(await getThingWith(BoardKind, board, "read", ctx)).readBoard(
-						includeArchived === undefined ? {} : { includeArchived },
-						ctx,
-					),
-				context,
-			);
+			const data = await chord(async (ctx) => {
+				const ref = await getThingWith(BoardKind, board, "read", ctx);
+				const [snapshot, pm] = await Promise.all([
+					ref.readBoard(includeArchived === undefined ? {} : { includeArchived }, ctx),
+					until(ref.pm, (v) => v !== undefined, ctx),
+				]);
+				return { ...snapshot, pm };
+			}, context);
 			const needle = search?.trim().toLowerCase();
 			const filtered = data.cards.filter((card) => {
 				if (columnId !== undefined && card.columnId !== columnId) return false;
@@ -240,7 +305,7 @@ function readBoard() {
 				}
 				return true;
 			});
-			return answered({ columns: data.columns, cards: filtered });
+			return answered({ columns: data.columns, cards: filtered, pm: data.pm });
 		},
 	});
 }
@@ -438,6 +503,45 @@ function notifyAssignee() {
 				),
 			);
 		},
+	});
+}
+
+function stopAssignee() {
+	return defineTool({
+		name: "stop-assignee",
+		description:
+			`Stops whatever run is currently active on the Roam agent session assigned to a Kanban card (${BOARD_FROM}). ` +
+			"Answers `{ session, stopped }` (`stopped: false` if the worker was already idle).",
+		parameters: obj({ board: BoardId, cardId: CardId }),
+		structuredOutputSchema: StopAssigneeResult,
+		execute: async ({ board, cardId }, _api, context) =>
+			answered(
+				await chord(
+					async (ctx) => (await getThingWith(BoardKind, board, "write", ctx)).stopAssignee({ cardId }, ctx),
+					context,
+				),
+			),
+	});
+}
+
+function setPm() {
+	return defineTool({
+		name: "set-pm",
+		description:
+			`Assigns, spawns, clears, or pauses/resumes the Project Manager (PM) session on a Kanban board (${BOARD_FROM}). ` +
+			"Needs Manage columns (Editor). The PM receives automatic follow-up notifications when other agents move a card, comment, mark it blocked, or fail.",
+		parameters: obj({
+			board: BoardId,
+			...SET_PM_FIELDS,
+		}),
+		structuredOutputSchema: SetPmResult,
+		execute: async ({ board, ...input }, _api, context) =>
+			answered(
+				await chord(
+					async (ctx) => (await getThingWith(BoardKind, board, "manage", ctx)).setPm(input, ctx),
+					context,
+				),
+			),
 	});
 }
 

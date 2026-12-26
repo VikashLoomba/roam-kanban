@@ -6,6 +6,7 @@ import {
 	arr,
 	bool,
 	Caller,
+	type Ctx,
 	EpochMs,
 	epochNow,
 	eq,
@@ -21,10 +22,12 @@ import {
 	type Tx,
 	union,
 	uuidv7,
+	WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import {
 	Assignee,
 	BoardId,
+	type BoardPm,
 	type BoardSummary,
 	CARDS_MAX,
 	type CardId,
@@ -36,10 +39,11 @@ import {
 	type KanbanCard,
 	type KanbanColumn,
 	type KanbanComment,
+	type PmBoardInfo,
 	type Priority,
 } from "./contract.ts";
 import { messages } from "./messages.ts";
-import { KanbanStore } from "./own.server.ts";
+import { type AssignedCardRef, KanbanStore, PmDocValue, SessionPmDocValue } from "./own.server.ts";
 import { kanbanPlugin } from "./plugin.ts";
 
 /** Unbounded brand column schemas (argument schemas enforce wire bounds). */
@@ -114,10 +118,52 @@ const OpenedSessions = kanbanPlugin.table("opened-sessions", {
 	key: ["session"],
 });
 
+/** One row per board that has an assigned Project Manager (PM) session. */
+const BoardPms = kanbanPlugin.table("board-pms", {
+	version: 1,
+	columns: {
+		board: BoardId,
+		session: SessionId,
+		label: str(),
+		boardName: str(),
+		boardWorkspace: WorkspaceId,
+		assignedAt: EpochMs,
+		assignedBy: json(Caller, { version: 1 }),
+		paused: bool(),
+	},
+	key: ["board"],
+	indexes: { by_session: ["session", "board"] },
+});
+
+/** Reactive keyed document per board holding its current PM (`null` when unassigned). */
+const BoardPmDocs = kanbanPlugin.document("board-pm-docs", {
+	schema: PmDocValue,
+	version: 1,
+	keyed: true,
+	persist: true,
+	initial: () => ({ pm: null }),
+	checkpointWhen: () => true,
+});
+
+/** Reactive keyed document per session holding all boards it manages as PM. */
+const SessionPmDocs = kanbanPlugin.document("session-pm-docs", {
+	schema: SessionPmDocValue,
+	version: 1,
+	keyed: true,
+	persist: true,
+	initial: () => ({ boards: [] }),
+	checkpointWhen: () => true,
+});
+
 const columnsOf = (board: BoardId) =>
 	query(Columns)
 		.where((r) => eq(r.board, board))
 		.orderBy((r) => r.position, "asc");
+
+const pmsOfSession = (session: SessionId) =>
+	query(BoardPms)
+		.where((r) => eq(r.session, session))
+		.orderBy((r) => r.board, "asc");
 
 const cardsOf = (board: BoardId) =>
 	query(Cards)
@@ -213,6 +259,36 @@ function cleanLabels(labels: readonly string[]): string[] {
 	return out;
 }
 
+function toBoardPm(row: {
+	session: SessionId;
+	label: string;
+	assignedAt: EpochMs;
+	assignedBy: Caller;
+	paused: boolean;
+}): BoardPm {
+	return {
+		session: row.session,
+		label: row.label,
+		assignedAt: row.assignedAt,
+		assignedBy: row.assignedBy,
+		paused: row.paused,
+	};
+}
+
+function toPmBoardInfo(row: {
+	board: BoardId;
+	boardName: string;
+	boardWorkspace: WorkspaceId;
+	paused: boolean;
+}): PmBoardInfo {
+	return {
+		board: row.board,
+		name: row.boardName,
+		workspace: row.boardWorkspace,
+		paused: row.paused,
+	};
+}
+
 /** Serves `KanbanStore` on `host`. */
 export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 	host.serve(KanbanStore, (_params, self) => {
@@ -220,6 +296,27 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 		const cards = self.table(Cards);
 		const comments = self.table(Comments);
 		const openedSessions = self.table(OpenedSessions);
+		const boardPms = self.table(BoardPms);
+		const pmOfBoard = self.document(BoardPmDocs);
+		const pmBoardsOfSession = self.document(SessionPmDocs);
+
+		const syncSessionPmDoc = async (session: SessionId, ctx: Ctx<PiRoamPrincipal>) => {
+			const rows = await self.tx(
+				async (tx) => (await tx.page(boardPms, pmsOfSession(session), 500)).items.map(toPmBoardInfo),
+				ctx,
+			);
+			if (rows.length === 0) {
+				await pmBoardsOfSession.retire(session, ctx);
+			} else {
+				await pmBoardsOfSession.change(
+					session,
+					(draft) => {
+						draft.boards = rows;
+					},
+					ctx,
+				);
+			}
+		};
 
 		const allColumns = async (tx: Tx, board: BoardId) =>
 			(await tx.page(columns, columnsOf(board), COLUMNS_MAX + 5)).items;
@@ -316,6 +413,8 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 					ofBoard: ({ board }: { board: BoardId }) => cardsOf(board),
 				},
 			),
+			pmOfBoard,
+			pmBoardsOfSession,
 
 			initBoard: ({ board, columns: names }, ctx) =>
 				self.tx(async (tx) => {
@@ -422,7 +521,12 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 					tx.update(cards, { board, id: input.cardId }, patch);
 					const updated = { ...row, ...patch };
 					const summary = await computeSummary(tx, board);
-					return { card: toCard(updated), summary };
+					return {
+						card: toCard(updated),
+						summary,
+						previousBlocked: row.blocked,
+						previousBlockedReason: row.blockedReason,
+					};
 				}, ctx),
 
 			moveCard: ({ board, input }, ctx) =>
@@ -432,6 +536,7 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 					const targetCol = await tx.get(columns, { board, id: input.columnId });
 					if (targetCol === undefined) throw columnNotFound(input.columnId);
 
+					const previousColumnId = row.columnId;
 					const now = epochNow();
 					if (row.columnId === input.columnId) {
 						const siblings = (await columnCards(tx, board, row.columnId)).filter((c) => c.id !== row.id);
@@ -446,7 +551,7 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 							}
 						}
 						const summary = await computeSummary(tx, board);
-						return { card: toCard({ ...row, position: idx, updatedAt: now }), summary };
+						return { card: toCard({ ...row, position: idx, updatedAt: now }), summary, previousColumnId };
 					}
 
 					const sourceSiblings = (await columnCards(tx, board, row.columnId)).filter((c) => c.id !== row.id);
@@ -470,7 +575,11 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 						}
 					}
 					const summary = await computeSummary(tx, board);
-					return { card: toCard({ ...row, columnId: input.columnId, position: idx, updatedAt: now }), summary };
+					return {
+						card: toCard({ ...row, columnId: input.columnId, position: idx, updatedAt: now }),
+						summary,
+						previousColumnId,
+					};
 				}, ctx),
 
 			setAssignee: ({ board, cardId, assignee, moveToColumnId }, ctx) =>
@@ -674,12 +783,80 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 
 			summaryOf: ({ board }, ctx) => self.tx((tx) => computeSummary(tx, board), ctx),
 
-			dropBoard: ({ board }, ctx) =>
-				self.tx(async (tx) => {
+			dropBoard: async ({ board }, ctx) => {
+				const prevSession = await self.tx(async (tx) => {
+					const prev = await tx.get(boardPms, { board });
 					tx.deleteWhere(comments, (r) => eq(r.board, board));
 					tx.deleteWhere(cards, (r) => eq(r.board, board));
 					tx.deleteWhere(columns, (r) => eq(r.board, board));
-					return null;
+					tx.delete(boardPms, { board });
+					return prev?.session;
+				}, ctx);
+				await pmOfBoard.retire(board, ctx);
+				if (prevSession !== undefined) await syncSessionPmDoc(prevSession, ctx);
+				return null;
+			},
+
+			readPm: ({ board }, ctx) =>
+				self.tx(async (tx) => {
+					const row = await tx.get(boardPms, { board });
+					return row === undefined ? null : toBoardPm(row);
+				}, ctx),
+
+			setPm: async ({ board, boardName, boardWorkspace, pm }, ctx) => {
+				const prevSession = await self.tx(async (tx) => {
+					const prev = await tx.get(boardPms, { board });
+					tx.put(boardPms, {
+						board,
+						boardName,
+						boardWorkspace,
+						session: pm.session,
+						label: pm.label,
+						assignedAt: pm.assignedAt,
+						assignedBy: pm.assignedBy,
+						paused: pm.paused,
+					});
+					return prev?.session;
+				}, ctx);
+				await pmOfBoard.change(
+					board,
+					(draft) => {
+						draft.pm = pm;
+					},
+					ctx,
+				);
+				await syncSessionPmDoc(pm.session, ctx);
+				if (prevSession !== undefined && prevSession !== pm.session) {
+					await syncSessionPmDoc(prevSession, ctx);
+				}
+				return pm;
+			},
+
+			clearPm: async ({ board }, ctx) => {
+				const prevSession = await self.tx(async (tx) => {
+					const prev = await tx.get(boardPms, { board });
+					tx.delete(boardPms, { board });
+					return prev?.session;
+				}, ctx);
+				await pmOfBoard.retire(board, ctx);
+				if (prevSession !== undefined) await syncSessionPmDoc(prevSession, ctx);
+				return null;
+			},
+
+			activePmCardsByAssignee: ({ session }, ctx) =>
+				self.tx(async (tx) => {
+					const matched: AssignedCardRef[] = [];
+					const allPms = (await tx.page(boardPms, query(BoardPms), 500)).items;
+					for (const pmRow of allPms) {
+						if (pmRow.paused || pmRow.session === session) continue;
+						const boardCards = await allCards(tx, pmRow.board);
+						for (const card of boardCards) {
+							if (!card.archived && card.assignee !== null && card.assignee.session === session) {
+								matched.push({ board: pmRow.board, cardId: card.id });
+							}
+						}
+					}
+					return matched;
 				}, ctx),
 
 			markInboxOpen: ({ session }, ctx) =>
@@ -691,11 +868,19 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 			isInboxOpen: ({ session }, ctx) =>
 				self.tx(async (tx) => (await tx.get(openedSessions, { session })) !== undefined, ctx),
 
-			forgetSession: ({ session }, ctx) =>
-				self.tx(async (tx) => {
+			forgetSession: async ({ session }, ctx) => {
+				const affectedBoards = await self.tx(async (tx) => {
+					const rows = (await tx.page(boardPms, pmsOfSession(session), 500)).items;
 					tx.delete(openedSessions, { session });
-					return null;
-				}, ctx),
+					tx.deleteWhere(boardPms, (r) => eq(r.session, session));
+					return rows.map((r) => r.board);
+				}, ctx);
+				for (const board of affectedBoards) {
+					await pmOfBoard.retire(board, ctx);
+				}
+				await pmBoardsOfSession.retire(session, ctx);
+				return null;
+			},
 		};
 	});
 }

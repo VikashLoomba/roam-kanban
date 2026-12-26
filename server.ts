@@ -15,13 +15,15 @@ import {
 	resolveCallerName,
 	type ServerHost,
 } from "./delegation.ts";
-import { KanbanStore } from "./own.server.ts";
+import { KanbanStore, PmNotifier } from "./own.server.ts";
+import { servePm, setPmAction, stopAssigneeAction } from "./pm.ts";
 import { serveStore } from "./store.ts";
 
 export default defineFacet((host, self) => {
 	serveStore(host);
 	serveSelections(host, [AllBoardsSelection, LiveSessionsSelection]);
-	// Forget any Kanban-opened session inbox record when a session is permanently removed.
+	servePm(host);
+	// Forget any Kanban-opened session inbox record and PM assignments when a session is permanently removed.
 	self.contribute(SessionRemoved, async (session, ctx) => {
 		await (await ctx.get(KanbanStore, {})).forgetSession({ session }, ctx);
 	});
@@ -30,13 +32,16 @@ export default defineFacet((host, self) => {
 		accepts: {
 			1: {
 				methods: {
-					// v1 callers send the same shape without `location` on `spawn`, which is optional in v2.
+					// v1 callers send the same shape without `location` on `spawn`, which is optional in v2/v3.
 					delegateCard: { args: (old) => old },
 				},
 			},
+			2: {},
 		},
 		implement: ({ thing, workspace, caller, self }) => {
 			const store = self.get(KanbanStore, {});
+			const pmDoc = store.pmOfBoard.at(thing);
+			const notifier = self.get(PmNotifier, {});
 			const runtime = self.registry(ServerRuntime);
 			const serverHost: ServerHost = { root: (fn, ctx) => runtime.value.host.root(fn, ctx) };
 			const board = { board: thing };
@@ -44,6 +49,7 @@ export default defineFacet((host, self) => {
 			return {
 				columns: () => self.list("columns", [[store.columns.ofBoard, board]]).value,
 				cards: () => self.list("cards", [[store.cards.ofBoard, board]]).value,
+				pm: () => self.derive([pmDoc], ([v]) => v.pm),
 
 				readBoard: ({ includeArchived }, ctx) =>
 					store.readBoard({ board: thing, ...(includeArchived === undefined ? {} : { includeArchived }) }, ctx),
@@ -78,14 +84,56 @@ export default defineFacet((host, self) => {
 				},
 
 				updateCard: async (input, ctx) => {
-					const { card, summary } = await store.updateCard({ board: thing, input }, ctx);
+					const { card, summary, previousBlocked, previousBlockedReason } = await store.updateCard(
+						{ board: thing, input },
+						ctx,
+					);
 					await publishBoardFacts(serverHost, thing, summary, ctx);
+					if (
+						caller.kind === "agent" &&
+						card.blocked &&
+						(!previousBlocked || card.blockedReason !== previousBlockedReason)
+					) {
+						void notifier
+							.enqueue(
+								{
+									board: thing,
+									workspace,
+									cardId: card.id,
+									actorSession: caller.session,
+									event: { kind: "blocked", blocked: true, reason: card.blockedReason },
+								},
+								ctx,
+							)
+							.catch(() => {});
+					}
 					return card;
 				},
 
 				moveCard: async (input, ctx) => {
-					const { card, summary } = await store.moveCard({ board: thing, input }, ctx);
+					const { card, summary, previousColumnId } = await store.moveCard({ board: thing, input }, ctx);
 					await publishBoardFacts(serverHost, thing, summary, ctx);
+					if (caller.kind === "agent" && previousColumnId !== card.columnId) {
+						try {
+							const { columns } = await store.readBoard({ board: thing, includeArchived: true }, ctx);
+							const fromColumn = columns.find((c) => c.id === previousColumnId)?.name ?? previousColumnId;
+							const toColumn = columns.find((c) => c.id === card.columnId)?.name ?? card.columnId;
+							void notifier
+								.enqueue(
+									{
+										board: thing,
+										workspace,
+										cardId: card.id,
+										actorSession: caller.session,
+										event: { kind: "moved", fromColumn, toColumn },
+									},
+									ctx,
+								)
+								.catch(() => {});
+						} catch {
+							// Best-effort PM notification.
+						}
+					}
 					return card;
 				},
 
@@ -97,7 +145,22 @@ export default defineFacet((host, self) => {
 
 				addComment: async ({ cardId, body }, ctx) => {
 					const authorName = await resolveCallerName(serverHost, caller, ctx);
-					return store.addComment({ board: thing, cardId, author: caller, authorName, body }, ctx);
+					const comment = await store.addComment({ board: thing, cardId, author: caller, authorName, body }, ctx);
+					if (caller.kind === "agent") {
+						void notifier
+							.enqueue(
+								{
+									board: thing,
+									workspace,
+									cardId,
+									actorSession: caller.session,
+									event: { kind: "commented", body: comment.body },
+								},
+								ctx,
+							)
+							.catch(() => {});
+					}
+					return comment;
 				},
 
 				delegateCard: (input, ctx) =>
@@ -119,6 +182,27 @@ export default defineFacet((host, self) => {
 
 				notifyAssignee: (input, ctx) =>
 					notifyAssigneeAction({
+						host: serverHost,
+						store,
+						board: thing,
+						workspace,
+						caller,
+						input,
+						ctx,
+					}),
+
+				stopAssignee: ({ cardId }, ctx) =>
+					stopAssigneeAction({
+						host: serverHost,
+						store,
+						board: thing,
+						caller,
+						cardId,
+						ctx,
+					}),
+
+				setPm: (input, ctx) =>
+					setPmAction({
 						host: serverHost,
 						store,
 						board: thing,

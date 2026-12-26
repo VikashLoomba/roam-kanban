@@ -432,6 +432,12 @@ export function CardDetailSheet({
 		void refreshAssigneeStatus();
 	};
 
+	const handleStop = async () => {
+		if (!write) return;
+		await delegateAction.run((ctx) => write.stopAssignee({ cardId: card.id }, ctx));
+		void refreshAssigneeStatus();
+	};
+
 	const handleNudge = async (e: FormEvent) => {
 		e.preventDefault();
 		if (!write || !nudgeText.trim()) return;
@@ -672,6 +678,18 @@ export function CardDetailSheet({
 									>
 										{t("cardOpenSession")}
 									</ButtonLink>
+									{write && assigneeStatus?.kind === "live" && assigneeStatus.run === "busy" ? (
+										<Button
+											type="button"
+											density="compact"
+											hierarchy="secondary"
+											pending={delegateAction.pending}
+											onClick={() => void handleStop()}
+											data-kanban-stop-assignee=""
+										>
+											{t("delegateStop")}
+										</Button>
+									) : null}
 									{write ? (
 										<Button
 											type="button"

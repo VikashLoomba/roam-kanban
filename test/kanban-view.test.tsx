@@ -17,6 +17,7 @@ import { waitFor } from "@testing-library/dom";
 import {
 	AllBoardsSelection,
 	BoardKind,
+	type BoardPm,
 	BoardView,
 	type CardId,
 	type ColumnId,
@@ -116,183 +117,215 @@ function makeBoardStandIn(args: {
 	readonly sessionsList: readonly SessionOption[];
 	readonly delegatedCalls: unknown[];
 	readonly notifiedCalls: unknown[];
+	readonly stoppedCalls?: unknown[];
 }) {
-	const { columnsSource, cardsSource, commentsByCard, sessionsList, delegatedCalls, notifiedCalls } = args;
-	return standIn(BoardKind, ({ self }) => ({
-		columns: () => columnsSource.list(self, "columns").value,
-		cards: () => cardsSource.list(self, "cards").value,
-		readBoard: async () => ({
-			columns: [...columnsSource.rows],
-			cards: [...cardsSource.rows],
-		}),
-		readCard: async ({ cardId }) => {
-			const found = cardsSource.rows.find((c) => c.id === cardId)!;
-			return { card: found, comments: [...(commentsByCard.get(cardId) ?? [])] };
-		},
-		listSessions: async () => ({ sessions: [...sessionsList] }),
-		assigneeStatus: async ({ cardId }) => {
-			const found = cardsSource.rows.find((c) => c.id === cardId);
-			if (!found?.assignee) return { kind: "unassigned" as const };
-			return {
-				kind: "live" as const,
-				session: found.assignee.session,
-				name: "Backend Agent",
-				isPrivate: false,
-				run: "busy" as const,
-				canMessage: true,
-			};
-		},
-		addCard: async (input) => {
-			const colId = input.columnId ?? colTodo;
-			const next: KanbanCard = {
-				id: `card-${cardsSource.rows.length + 1}` as CardId,
-				columnId: colId,
-				position: cardsSource.rows.filter((c) => c.columnId === colId).length,
-				title: input.title,
-				description: input.description ?? "",
-				priority: input.priority ?? "normal",
-				labels: input.labels ?? [],
-				blocked: input.blocked ?? false,
-				blockedReason: input.blockedReason ?? "",
-				archived: false,
-				assignee: null,
-				reporterSession: null,
-				createdBy: AUTHOR,
-				createdAt: NOW,
-				updatedAt: NOW,
-				commentCount: 0,
-			};
-			cardsSource.set([...cardsSource.rows, next]);
-			return next;
-		},
-		updateCard: async (input) => {
-			let updated!: KanbanCard;
-			cardsSource.set(
-				cardsSource.rows.map((c) => {
-					if (c.id !== input.cardId) return c;
-					updated = {
-						...c,
-						title: input.title ?? c.title,
-						description: input.description ?? c.description,
-						priority: input.priority ?? c.priority,
-						labels: input.labels ?? c.labels,
-						blocked: input.blocked ?? c.blocked,
-						blockedReason: input.blockedReason ?? c.blockedReason,
-						archived: input.archived ?? c.archived,
-					};
-					return updated;
-				}),
-			);
-			return updated;
-		},
-		moveCard: async ({ cardId, columnId }) => {
-			let moved!: KanbanCard;
-			cardsSource.set(
-				cardsSource.rows.map((c) => {
-					if (c.id !== cardId) return c;
-					moved = { ...c, columnId, position: 0 };
-					return moved;
-				}),
-			);
-			return moved;
-		},
-		deleteCard: async ({ cardId }) => {
-			cardsSource.set(cardsSource.rows.filter((c) => c.id !== cardId));
-			return null;
-		},
-		addComment: async ({ cardId, body }) => {
-			const comment: KanbanComment = {
-				id: `cm-${Date.now()}` as CommentId,
-				cardId,
-				author: AUTHOR,
-				authorName: "Anna",
-				body,
-				createdAt: NOW,
-			};
-			commentsByCard.set(cardId, [...(commentsByCard.get(cardId) ?? []), comment]);
-			cardsSource.set(
-				cardsSource.rows.map((c) => (c.id === cardId ? { ...c, commentCount: c.commentCount + 1 } : c)),
-			);
-			return comment;
-		},
-		delegateCard: async (input) => {
-			delegatedCalls.push(input);
-			let updated!: KanbanCard;
-			cardsSource.set(
-				cardsSource.rows.map((c) => {
-					if (c.id !== input.cardId) return c;
-					updated = {
-						...c,
-						assignee: {
-							session: workerSession,
-							label: "Backend Agent",
-							assignedAt: NOW,
-							assignedBy: AUTHOR,
-							lastNotifiedAt: NOW,
-						},
-					};
-					return updated;
-				}),
-			);
-			return {
-				card: updated,
-				session: workerSession,
-				sessionName: "Backend Agent",
-				spawned: false,
-				notified: true,
-			};
-		},
-		unassignCard: async ({ cardId }) => {
-			let updated!: KanbanCard;
-			cardsSource.set(
-				cardsSource.rows.map((c) => {
-					if (c.id !== cardId) return c;
-					updated = { ...c, assignee: null };
-					return updated;
-				}),
-			);
-			return updated;
-		},
-		notifyAssignee: async (input) => {
-			notifiedCalls.push(input);
-			return { session: workerSession };
-		},
-		addColumn: async ({ name, wipLimit }) => {
-			const next: KanbanColumn = {
-				id: `col-${columnsSource.rows.length + 1}` as ColumnId,
-				name,
-				position: columnsSource.rows.length,
-				wipLimit: wipLimit ?? null,
-			};
-			columnsSource.set([...columnsSource.rows, next]);
-			return next;
-		},
-		updateColumn: async ({ columnId, name, wipLimit }) => {
-			let updated!: KanbanColumn;
-			columnsSource.set(
-				columnsSource.rows.map((c) => {
-					if (c.id !== columnId) return c;
-					updated = {
-						...c,
-						name: name ?? c.name,
-						wipLimit: wipLimit === undefined ? c.wipLimit : wipLimit,
-					};
-					return updated;
-				}),
-			);
-			return updated;
-		},
-		reorderColumns: async ({ columnIds }) => {
-			const byId = new Map(columnsSource.rows.map((c) => [c.id, c]));
-			const next = columnIds.map((id, i) => ({ ...byId.get(id)!, position: i }));
-			columnsSource.set(next);
-			return next;
-		},
-		deleteColumn: async ({ columnId }) => {
-			columnsSource.set(columnsSource.rows.filter((c) => c.id !== columnId));
-			return null;
-		},
-	}));
+	const { columnsSource, cardsSource, commentsByCard, sessionsList, delegatedCalls, notifiedCalls, stoppedCalls } =
+		args;
+	return standIn(BoardKind, ({ self }) => {
+		const pm = self.writable<BoardPm | null>(null);
+		return {
+			columns: () => columnsSource.list(self, "columns").value,
+			cards: () => cardsSource.list(self, "cards").value,
+			pm: () => self.derive([pm], ([v]) => v),
+			readBoard: async () => ({
+				columns: [...columnsSource.rows],
+				cards: [...cardsSource.rows],
+			}),
+			readCard: async ({ cardId }) => {
+				const found = cardsSource.rows.find((c) => c.id === cardId)!;
+				return { card: found, comments: [...(commentsByCard.get(cardId) ?? [])] };
+			},
+			listSessions: async () => ({ sessions: [...sessionsList] }),
+			assigneeStatus: async ({ cardId }) => {
+				const found = cardsSource.rows.find((c) => c.id === cardId);
+				if (!found?.assignee) return { kind: "unassigned" as const };
+				return {
+					kind: "live" as const,
+					session: found.assignee.session,
+					name: "Backend Agent",
+					isPrivate: false,
+					run: "busy" as const,
+					canMessage: true,
+				};
+			},
+			addCard: async (input) => {
+				const colId = input.columnId ?? colTodo;
+				const next: KanbanCard = {
+					id: `card-${cardsSource.rows.length + 1}` as CardId,
+					columnId: colId,
+					position: cardsSource.rows.filter((c) => c.columnId === colId).length,
+					title: input.title,
+					description: input.description ?? "",
+					priority: input.priority ?? "normal",
+					labels: input.labels ?? [],
+					blocked: input.blocked ?? false,
+					blockedReason: input.blockedReason ?? "",
+					archived: false,
+					assignee: null,
+					reporterSession: null,
+					createdBy: AUTHOR,
+					createdAt: NOW,
+					updatedAt: NOW,
+					commentCount: 0,
+				};
+				cardsSource.set([...cardsSource.rows, next]);
+				return next;
+			},
+			updateCard: async (input) => {
+				let updated!: KanbanCard;
+				cardsSource.set(
+					cardsSource.rows.map((c) => {
+						if (c.id !== input.cardId) return c;
+						updated = {
+							...c,
+							title: input.title ?? c.title,
+							description: input.description ?? c.description,
+							priority: input.priority ?? c.priority,
+							labels: input.labels ?? c.labels,
+							blocked: input.blocked ?? c.blocked,
+							blockedReason: input.blockedReason ?? c.blockedReason,
+							archived: input.archived ?? c.archived,
+						};
+						return updated;
+					}),
+				);
+				return updated;
+			},
+			moveCard: async ({ cardId, columnId }) => {
+				let moved!: KanbanCard;
+				cardsSource.set(
+					cardsSource.rows.map((c) => {
+						if (c.id !== cardId) return c;
+						moved = { ...c, columnId, position: 0 };
+						return moved;
+					}),
+				);
+				return moved;
+			},
+			deleteCard: async ({ cardId }) => {
+				cardsSource.set(cardsSource.rows.filter((c) => c.id !== cardId));
+				return null;
+			},
+			addComment: async ({ cardId, body }) => {
+				const comment: KanbanComment = {
+					id: `cm-${Date.now()}` as CommentId,
+					cardId,
+					author: AUTHOR,
+					authorName: "Anna",
+					body,
+					createdAt: NOW,
+				};
+				commentsByCard.set(cardId, [...(commentsByCard.get(cardId) ?? []), comment]);
+				cardsSource.set(
+					cardsSource.rows.map((c) => (c.id === cardId ? { ...c, commentCount: c.commentCount + 1 } : c)),
+				);
+				return comment;
+			},
+			delegateCard: async (input) => {
+				delegatedCalls.push(input);
+				let updated!: KanbanCard;
+				cardsSource.set(
+					cardsSource.rows.map((c) => {
+						if (c.id !== input.cardId) return c;
+						updated = {
+							...c,
+							assignee: {
+								session: workerSession,
+								label: "Backend Agent",
+								assignedAt: NOW,
+								assignedBy: AUTHOR,
+								lastNotifiedAt: NOW,
+							},
+						};
+						return updated;
+					}),
+				);
+				return {
+					card: updated,
+					session: workerSession,
+					sessionName: "Backend Agent",
+					spawned: false,
+					notified: true,
+				};
+			},
+			unassignCard: async ({ cardId }) => {
+				let updated!: KanbanCard;
+				cardsSource.set(
+					cardsSource.rows.map((c) => {
+						if (c.id !== cardId) return c;
+						updated = { ...c, assignee: null };
+						return updated;
+					}),
+				);
+				return updated;
+			},
+			notifyAssignee: async (input) => {
+				notifiedCalls.push(input);
+				return { session: workerSession };
+			},
+			stopAssignee: async ({ cardId }) => {
+				stoppedCalls?.push(cardId);
+				return { session: workerSession, stopped: true };
+			},
+			setPm: async (input) => {
+				if (input.target === undefined) {
+					const cur = pm.value;
+					if (cur === null) throw new Error("no PM");
+					const next: BoardPm = { ...cur, paused: input.paused ?? cur.paused };
+					pm.set(next);
+					return { pm: next, spawned: false };
+				}
+				if (input.target.kind === "clear") {
+					pm.set(null);
+					return { pm: null, spawned: false };
+				}
+				const next: BoardPm = {
+					session: input.target.kind === "existing" ? input.target.session : workerSession,
+					label: input.target.kind === "spawn" ? (input.target.name ?? "Board PM") : "Backend Agent",
+					assignedAt: NOW,
+					assignedBy: AUTHOR,
+					paused: input.paused ?? false,
+				};
+				pm.set(next);
+				return { pm: next, spawned: input.target.kind === "spawn" };
+			},
+			addColumn: async ({ name, wipLimit }) => {
+				const next: KanbanColumn = {
+					id: `col-${columnsSource.rows.length + 1}` as ColumnId,
+					name,
+					position: columnsSource.rows.length,
+					wipLimit: wipLimit ?? null,
+				};
+				columnsSource.set([...columnsSource.rows, next]);
+				return next;
+			},
+			updateColumn: async ({ columnId, name, wipLimit }) => {
+				let updated!: KanbanColumn;
+				columnsSource.set(
+					columnsSource.rows.map((c) => {
+						if (c.id !== columnId) return c;
+						updated = {
+							...c,
+							name: name ?? c.name,
+							wipLimit: wipLimit === undefined ? c.wipLimit : wipLimit,
+						};
+						return updated;
+					}),
+				);
+				return updated;
+			},
+			reorderColumns: async ({ columnIds }) => {
+				const byId = new Map(columnsSource.rows.map((c) => [c.id, c]));
+				const next = columnIds.map((id, i) => ({ ...byId.get(id)!, position: i }));
+				columnsSource.set(next);
+				return next;
+			},
+			deleteColumn: async ({ columnId }) => {
+				columnsSource.set(columnsSource.rows.filter((c) => c.id !== columnId));
+				return null;
+			},
+		};
+	});
 }
 
 describe("Kanban Board view", () => {
@@ -449,6 +482,49 @@ describe("Kanban Board view", () => {
 		await page.user.click(document.querySelector("[data-kanban-nudge-send]") as HTMLButtonElement);
 		await waitFor(() => {
 			assert.equal(notifiedCalls.length, 1);
+		});
+
+		// Busy assigned session displays the Stop button
+		assert.ok(document.querySelector("[data-kanban-stop-assignee]") !== null);
+		assert.deepEqual(page.errors, []);
+	});
+
+	it("opens PM sheet to assign, pause/resume, and clear the board PM", async () => {
+		await page.screen.findByText("Draft RFC");
+
+		// Initially shows Assign PM button
+		const assignBtn = document.querySelector("[data-kanban-assign-pm]") as HTMLButtonElement;
+		assert.ok(assignBtn !== null);
+		await page.user.click(assignBtn);
+
+		await waitFor(() => {
+			assert.ok(document.querySelector("[data-kanban-pm-sheet]") !== null);
+		});
+
+		// Switch to existing session mode and assign Backend Agent as PM
+		await page.user.click(document.querySelector("[data-kanban-pm-mode-existing]") as HTMLButtonElement);
+		await waitFor(() => {
+			const sel = document.querySelector("[data-kanban-pm-session-select]") as HTMLSelectElement | null;
+			assert.ok(sel !== null && sel.value === workerSession);
+		});
+		await page.user.click(document.querySelector("[data-kanban-pm-submit]") as HTMLButtonElement);
+
+		await waitFor(() => {
+			assert.ok(document.querySelector(`[data-kanban-pm-current="${workerSession}"]`) !== null);
+			assert.ok(document.querySelector(`[data-kanban-pm-button="${workerSession}"]`) !== null);
+		});
+
+		// Pause notifications and verify badge updates
+		await page.user.click(document.querySelector("[data-kanban-pm-toggle-pause]") as HTMLButtonElement);
+		await waitFor(() => {
+			const pill = document.querySelector(`[data-kanban-pm-button="${workerSession}"]`);
+			assert.ok(pill?.textContent?.includes("(paused)"));
+		});
+
+		// Clear PM and verify Assign PM button returns
+		await page.user.click(document.querySelector("[data-kanban-pm-clear]") as HTMLButtonElement);
+		await waitFor(() => {
+			assert.ok(document.querySelector("[data-kanban-assign-pm]") !== null);
 		});
 		assert.deepEqual(page.errors, []);
 	});

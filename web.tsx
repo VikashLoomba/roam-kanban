@@ -8,10 +8,10 @@ import { thingMention } from "@earendil-works/pi-roam/v1/web/mentions";
 import { entryRenderer } from "@earendil-works/pi-roam/v1/web/transcript";
 import { BoardRoute } from "./board-route.ts";
 import { BOARD_READ, BoardScreen } from "./board-view.tsx";
-import { BoardKind, BoardView, DelegationEntry, KanbanApp } from "./contract.ts";
+import { BoardKind, BoardView, DelegationEntry, KanbanApp, PmUpdateEntry } from "./contract.ts";
 import { KANBAN_APP_SETTINGS, KanbanAppRoute, KanbanAppView } from "./kanban-app.tsx";
 import { messages } from "./messages.ts";
-import { DelegationEntryBody, registerKanbanToolCards } from "./transcript-cards.tsx";
+import { DelegationEntryBody, PmUpdateEntryBody, registerKanbanToolCards } from "./transcript-cards.tsx";
 
 export default defineFacet((_host, self) => {
 	thingPage(self, BoardKind, {
@@ -45,6 +45,7 @@ export default defineFacet((_host, self) => {
 	});
 
 	entryRenderer(self, DelegationEntry, DelegationEntryBody);
+	entryRenderer(self, PmUpdateEntry, PmUpdateEntryBody);
 	registerKanbanToolCards(self);
 
 	self.contribute(Recommended, [
