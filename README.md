@@ -2,6 +2,16 @@
 
 Kanban boards for Pi Roam so agents can orchestrate, delegate, and report on work across Roam sessions while owners keep a live overview of everything in flight. Intentionally plain and focused: no worktrees, git automation, or opinionated repo workflows.
 
+## Install
+
+Install directly into a running Pi Roam instance from the CLI:
+
+```sh
+pi-roam plugin install git:github.com/VikashLoomba/roam-kanban
+```
+
+Or add `git:github.com/VikashLoomba/roam-kanban` from the **Plugins** page in Pi Roam.
+
 ## What it adds
 
 - **Kanban board kind (`vikash.kanban.board`)**: a place-scoped content thing usable in Global, any Project/Workspace, or inside a Session. Openable beside chat, shareable via Roam roles, and `@`-mentionable in composers (expands to a compact column-by-column snapshot with card IDs, priorities, blockers, and assigned sessions).
@@ -58,3 +68,7 @@ npm run check
 npm test
 npm run test:page
 ```
+
+## License
+
+MIT — see [`LICENSE`](./LICENSE).
